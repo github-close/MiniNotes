@@ -15,14 +15,12 @@ use windows_sys::Win32::Graphics::Gdi::{
     SetTextColor, DT_NOPREFIX, DT_SINGLELINE, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_DELETE, VK_ESCAPE, VK_SPACE,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, DefWindowProcW, GetAncestor, GetClientRect, LoadCursorW, PostMessageW,
+    CS_DBLCLKS, DefWindowProcW, GetAncestor, GetClientRect, LoadCursorW,
     RegisterClassW, GA_ROOT, IDC_ARROW, WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SIZE, WNDCLASSW,
+    WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW,
 };
 
 use crate::theme;
@@ -763,19 +761,13 @@ unsafe extern "system" fn todo_list_wndproc(
             });
             0
         }
-        WM_KEYDOWN => {
+        // 快捷键按「待办列表」这个位置查表（键位表见 keys.rs），命中则投递给主窗口
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
-            let vk = wp as u32;
-            if vk == VK_DELETE as u32 {
-                unsafe { PostMessageW(root, window::MSG_DEL_TODO, 0, 0) };
-                return 1;
-            }
-            if vk == VK_SPACE as u32 {
-                unsafe { PostMessageW(root, window::MSG_TOGGLE_TODO, 0, 0) };
-                return 1;
-            }
-            if vk == VK_ESCAPE as u32 {
-                unsafe { PostMessageW(root, window::MSG_ESC_HIDE, 0, 0) };
+            let pressed = crate::keys::Binding::new(crate::keys::pressed_mods(), wp as u32);
+            let action = with_app(|app| app.cfg.keys.lookup(crate::keys::Scope::TodoList, pressed));
+            if let Some(action) = action {
+                window::post_action(root, action);
                 return 1;
             }
             DefWindowProcW(hwnd, msg, wp, lp)

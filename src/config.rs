@@ -1,11 +1,14 @@
 use std::path::PathBuf;
 
+use crate::keys::{self, KeyBindings};
 use crate::util;
 
 #[derive(Clone)]
 pub struct Config {
     pub hotkey_mods: u32, // MOD_ALT/MOD_CONTROL/MOD_SHIFT/MOD_WIN 组合，不含 MOD_NOREPEAT
     pub hotkey_vk: u32,
+    /// 应用内快捷键（每行 `kb_<操作>=<mods>,<vk>`，缺失或非法的行回落默认键位）
+    pub keys: KeyBindings,
     pub auto_hide: bool,
     pub autostart: bool,
     pub theme: String, // "light" / "dark" / "yellow" / "system"
@@ -26,6 +29,7 @@ impl Default for Config {
         Config {
             hotkey_mods: 1, // MOD_ALT
             hotkey_vk: 0x4E, // 'N'
+            keys: KeyBindings::default(),
             auto_hide: true,
             autostart: false,
             theme: "system".into(),
@@ -54,6 +58,13 @@ pub fn load() -> Config {
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         let (k, v) = (k.trim(), v.trim());
+        if k.starts_with("kb_") {
+            // 快捷键行：非法的保留默认值，不影响其余配置
+            if let Some((action, binding)) = keys::parse_line(k, v) {
+                cfg.keys.set(action, binding);
+            }
+            continue;
+        }
         match k {
             "hotkey_mods" => cfg.hotkey_mods = v.parse().unwrap_or(cfg.hotkey_mods),
             "hotkey_vk" => cfg.hotkey_vk = v.parse().unwrap_or(cfg.hotkey_vk),
@@ -98,6 +109,6 @@ pub fn save(cfg: &Config) {
         cfg.last_note,
         cfg.ed_font,
         cfg.ed_size,
-    );
+    ) + &keys::config_lines(cfg.keys);
     let _ = std::fs::write(config_path(), text);
 }

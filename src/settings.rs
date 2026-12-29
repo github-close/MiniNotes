@@ -1,13 +1,14 @@
 use std::cell::RefCell;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BeginPaint, BLENDFUNCTION, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CreateCompatibleDC, CreateDIBSection, CreateFontW, DIB_RGB_COLORS,
     DeleteDC, EndPaint, FillRect, GetDC, InvalidateRect, CreateSolidBrush, DeleteObject,
     PAINTSTRUCT, ReleaseDC, SelectObject, DEFAULT_CHARSET, DrawTextW, EnumFontFamiliesExW,
     GetTextFaceW, LOGFONTW, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT, DT_END_ELLIPSIS,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, GetMonitorInfoW, MonitorFromWindow, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
@@ -19,17 +20,21 @@ use windows_sys::Win32::UI::Controls::{
     ODS_COMBOBOXEDIT, ODS_SELECTED, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, VK_CONTROL, VK_LWIN, VK_MENU,
-    VK_RWIN, VK_SHIFT,
+    EnableWindow, SetFocus, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, MOD_ALT, MOD_CONTROL,
+    MOD_SHIFT,
+    MOD_WIN,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_OWNERDRAW,
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect,
     LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetWindowTextW, ShowWindow, SW_SHOW, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    SetWindowTextW, ShowWindow, SW_SHOW, SW_HIDE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    MoveWindow,
+    SystemParametersInfoW, SPI_GETWORKAREA,
+    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_CTLCOLORSTATIC, WM_CTLCOLOREDIT, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_MEASUREITEM,
-    WM_PAINT,
+    WM_PAINT, WM_KILLFOCUS, WM_SYSCHAR,
     BM_CLICK, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SYSKEYDOWN, WS_GROUP,
     WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     ES_MULTILINE, WM_PASTE,
@@ -42,6 +47,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CBN_DROPDOWN,
 };
 
+use crate::keys::{self, Binding};
 use crate::theme::{self, BtnAlign, BtnKind};
 use crate::util::{self, wide};
 use crate::window::with_app;
@@ -74,9 +80,25 @@ const CB_ESIZE: u32 = 20; // 字号下拉（可输入）
 // 第四档主题（浅黄）：单选钮 + 其 STATIC 文字标签
 const RD_YELLOW: u32 = 21;
 const ST_RDY: u32 = 22;
+// 快捷键页：页切换按钮、提示行、「恢复默认」
+const BTN_PAGE_GENERAL: u32 = 23;
+const BTN_PAGE_KEYS: u32 = 24;
+const ST_KHINT: u32 = 25;
+const BTN_KRESET: u32 = 26;
+// 常规页「主题：」标签。此前写作 ST_LABEL + 100（= 101），与键位按钮 KB_BTN_BASE + 1 撞号：
+// 按 ID 查控件只认 ID、取 Z 序靠前的那个，录入提示被写到了这个隐藏的标签上
+const ST_THEME: u32 = 27;
+// 快捷键表格的行控件，ID = 基址 + keys::ENTRIES 下标。单个控件的 ID 不得落进这几段
+// （control_ids_do_not_overlap 守着）
+const KB_BTN_BASE: u32 = 100; // 可修改操作的键位按钮
+const ST_KSCOPE_BASE: u32 = 200; // 「位置」列
+const ST_KLABEL_BASE: u32 = 300; // 「操作」列
+const ST_KFIXED_BASE: u32 = 400; // 固定项的键位文字
 const SUB_CAPTURE: usize = 10;
 const SUB_SBTN: usize = 11;
 const SUB_COMBO: usize = 12;
+const SUB_OBTN: usize = 13; // 页切换 / 恢复默认 / 键位按钮的悬停跟踪
+const SUB_KBTN: usize = 14; // 键位按钮的录入
 const SS_NOTIFY: u32 = 0x0100; // windows-sys 0.52 缺失
 const EM_SETRECT: u32 = 0x00B3; // windows-sys 0.52 缺失：设置 EDIT 格式矩形
 
@@ -86,6 +108,30 @@ const EM_SETRECT: u32 = 0x00B3; // windows-sys 0.52 缺失：设置 EDIT 格式�
 const LOGO_SIZE: i32 = 42;
 const BANNER_SHIFT: i32 = 56;
 static LOGO_BIN: &[u8] = include_bytes!("../assets/brand/settings-logo.bin");
+
+// 两页各自的客户区高度与底部按钮行（客户区坐标）。常规页沿用原布局；
+// 快捷键页是一张 KEYS_ROWS 行 × 26px 的表：位置 | 操作 | 键位
+const GENERAL_CLIENT_H: i32 = 258 + BANNER_SHIFT;
+const GENERAL_BTN_ROW_Y: i32 = 214 + BANNER_SHIFT;
+const KEYS_TOP: i32 = BANNER_SHIFT + 12;
+const KEYS_ROW_H: i32 = 26;
+const KEYS_ROWS: i32 = keys::Action::COUNT as i32;
+const KEYS_COL_SCOPE: i32 = 14;
+const KEYS_COL_LABEL: i32 = 96;
+const KEYS_COL_KEY: i32 = 226;
+const KEYS_KEY_W: i32 = 144;
+const KEYS_HINT_Y: i32 = KEYS_TOP + KEYS_ROWS * KEYS_ROW_H + 6;
+const KEYS_HINT_H: i32 = 36; // 两行：默认提示一行，被拒的原因可能两行
+const KEYS_BTN_ROW_Y: i32 = KEYS_HINT_Y + KEYS_HINT_H + 10;
+const KEYS_CLIENT_H: i32 = KEYS_BTN_ROW_Y + 30 + 14;
+const KEYS_HINT_TEXT: &str = "点击键位后按下新的组合键，立即生效；Esc 取消录入。列表内用方向键移动选择。";
+const KEYS_CAPTURING: &str = "按下组合键…";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    General,
+    Keys,
+}
 
 struct SettingsState {
     hwnd: HWND,
@@ -109,6 +155,17 @@ struct SettingsState {
     // 打开设置时停用了全局热键（否则当前已注册的组合键会被系统拦截去切换主窗口，
     // 输入框永远捕获不到最后那个主键）。关闭时按此标记恢复注册
     hk_dismissed: bool,
+    page: Page,
+    // 两页各自的控件（切页时整体显示/隐藏）；页切换按钮与关闭按钮（常规页叫「取消」）常驻，
+    // 保存只在常规页
+    general_ctrls: Vec<HWND>,
+    keys_ctrls: Vec<HWND>,
+    // 页切换 / 恢复默认 / 键位按钮的悬停/按下状态（按句柄存放）
+    btn_states: Vec<(isize, bool, bool)>,
+    // 正在录入键位的操作
+    capture: Option<keys::Action>,
+    // 快捷键页提示行的错误文案；None = 显示默认提示
+    key_error: Option<String>,
 }
 
 thread_local! {
@@ -237,9 +294,9 @@ pub fn autostart_stale() -> bool {
 
 pub fn open(owner: HWND) {
     if st_ready() {
-        with_st(|s| unsafe {
-            SetForegroundWindow(s.hwnd);
-        });
+        // 句柄先取出借用再调用：激活窗口会同步发消息，不能在借用期间做
+        let dlg = with_st(|s| s.hwnd);
+        unsafe { SetForegroundWindow(dlg) };
         return;
     }
 
@@ -401,7 +458,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 
             let st_title = mk("STATIC", "MiniNotes", WS_CHILD | WS_VISIBLE, 66, 12, 160, 24, ST_TITLE);
             let tag_text = format!("托盘常驻的极简便签 · v{}", env!("CARGO_PKG_VERSION"));
-            let st_tag = mk("STATIC", &tag_text, WS_CHILD | WS_VISIBLE, 66, 38, 270, 16, ST_TAG);
+            let st_tag = mk("STATIC", &tag_text, WS_CHILD | WS_VISIBLE, 66, 38, 176, 16, ST_TAG);
 
             let st_label = mk("STATIC", "全局热键：", WS_CHILD | WS_VISIBLE, 14, 16 + BANNER_SHIFT, 62, 18, ST_LABEL);
             let ed = mk("EDIT", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE as u32, 80, 12 + BANNER_SHIFT, 172, 24, ED_HOTKEY);
@@ -413,7 +470,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 14, 42 + BANNER_SHIFT, 360, 36,
                 ST_HINT,
             );
-            let st_theme = mk("STATIC", "主题：", WS_CHILD | WS_VISIBLE, 14, 88 + BANNER_SHIFT, 62, 18, ST_LABEL + 100);
+            let st_theme = mk("STATIC", "主题：", WS_CHILD | WS_VISIBLE, 14, 88 + BANNER_SHIFT, 62, 18, ST_THEME);
             // 单选钮只留圆圈、文字由 STATIC 承担：系统自绘的单选/复选文字颜色
             // 不受 WM_CTLCOLORSTATIC 控制，暗色下会隐入背景（与下方复选框同理）；
             // SS_NOTIFY 让点击文字也能切换对应单选钮
@@ -475,13 +532,53 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 304, 174 + BANNER_SHIFT, 62, 240,
                 CB_ESIZE,
             );
-            let btn_save = mk("BUTTON", "保存", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 204, 214 + BANNER_SHIFT, 80, 30, BTN_SAVE);
-            let btn_cancel = mk("BUTTON", "取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 292, 214 + BANNER_SHIFT, 80, 30, BTN_CANCEL);
+            let btn_save = mk("BUTTON", "保存", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 204, GENERAL_BTN_ROW_Y, 80, 30, BTN_SAVE);
+            let btn_cancel = mk("BUTTON", "取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 292, GENERAL_BTN_ROW_Y, 80, 30, BTN_CANCEL);
+
+            // ---- 页切换（banner 行右侧）：选中页强调色填充，同主界面的药丸页签 ----
+            let pg_general = mk("BUTTON", "常规", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 246, 15, 60, 28, BTN_PAGE_GENERAL);
+            let pg_keys = mk("BUTTON", "快捷键", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 310, 15, 60, 28, BTN_PAGE_KEYS);
+
+            // ---- 快捷键页（打开设置时停在常规页，这里先建成隐藏）----
+            // 「位置」只在每组的第一行写：相邻两行位置相同则留空
+            let mut scope_sts: Vec<HWND> = Vec::new();
+            let mut label_sts: Vec<HWND> = Vec::new();
+            let mut fixed_sts: Vec<HWND> = Vec::new();
+            let mut key_btns: Vec<HWND> = Vec::new();
+            for (idx, e) in keys::ENTRIES.iter().enumerate() {
+                let y = KEYS_TOP + idx as i32 * KEYS_ROW_H;
+                let first_of_group =
+                    idx == 0 || keys::ENTRIES[idx - 1].scope.caption() != e.scope.caption();
+                scope_sts.push(mk("STATIC", if first_of_group { e.scope.caption() } else { "" }, WS_CHILD, KEYS_COL_SCOPE, y + 4, 78, 18, ST_KSCOPE_BASE + idx as u32));
+                label_sts.push(mk("STATIC", e.label, WS_CHILD, KEYS_COL_LABEL, y + 4, 128, 18, ST_KLABEL_BASE + idx as u32));
+                if e.fixed {
+                    // 固定项只展示：次级色文字，没有按钮
+                    fixed_sts.push(mk("STATIC", &e.default.text(), WS_CHILD, KEYS_COL_KEY + 8, y + 4, KEYS_KEY_W - 8, 18, ST_KFIXED_BASE + idx as u32));
+                } else {
+                    key_btns.push(mk("BUTTON", "", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32, KEYS_COL_KEY, y + 1, KEYS_KEY_W, KEYS_ROW_H - 2, KB_BTN_BASE + idx as u32));
+                }
+            }
+            let st_khint = mk("STATIC", KEYS_HINT_TEXT, WS_CHILD, 14, KEYS_HINT_Y, 356, KEYS_HINT_H, ST_KHINT);
+            let btn_kreset = mk("BUTTON", "恢复默认", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32, 14, KEYS_BTN_ROW_Y, 96, 30, BTN_KRESET);
+            let general_ctrls = vec![
+                st_label, ed, st_hint, st_theme, rd_light, rd_dark, rd_yellow, rd_system, st_rdl, st_rdd,
+                st_rdy, st_rds, chk_hide, st_hide, chk_auto, st_auto, st_edfont, cb_face, cb_size,
+            ];
+            let mut keys_ctrls: Vec<HWND> = Vec::new();
+            keys_ctrls.extend(&scope_sts);
+            keys_ctrls.extend(&label_sts);
+            keys_ctrls.extend(&fixed_sts);
+            keys_ctrls.extend(&key_btns);
+            keys_ctrls.push(st_khint);
+            keys_ctrls.push(btn_kreset);
 
             util::apply_font(st_title, font_title);
             util::apply_font(st_tag, font);
-            for h in [st_label, ed, st_theme, rd_light, st_rdl, rd_dark, st_rdd, rd_yellow, st_rdy, rd_system, st_rds, chk_hide, st_hide, chk_auto, st_auto, st_hint, btn_save, btn_cancel, st_edfont, cb_face, cb_size] {
+            for h in [st_label, ed, st_theme, rd_light, st_rdl, rd_dark, st_rdd, rd_yellow, st_rdy, rd_system, st_rds, chk_hide, st_hide, chk_auto, st_auto, st_hint, btn_save, btn_cancel, st_edfont, cb_face, cb_size, pg_general, pg_keys, st_khint, btn_kreset] {
                 util::apply_font(h, font);
+            }
+            for h in scope_sts.iter().chain(&label_sts).chain(&fixed_sts).chain(&key_btns) {
+                util::apply_font(*h, font);
             }
 
             // 复选框/单选钮的图形与热键输入框的光标在暗色下用系统暗色主题绘制（文字由 STATIC 承担）；
@@ -532,6 +629,14 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             SetWindowSubclass(cb_size, Some(combo_proc), SUB_COMBO, 0);
             SetWindowSubclass(btn_save, Some(sbtn_proc), SUB_SBTN, 0);
             SetWindowSubclass(btn_cancel, Some(sbtn_proc), SUB_SBTN + 1, 0);
+            for b in [pg_general, pg_keys, btn_kreset] {
+                SetWindowSubclass(b, Some(obtn_proc), SUB_OBTN, 0);
+            }
+            // 键位按钮叠两层：录入（按键）在外，悬停跟踪在内
+            for b in &key_btns {
+                SetWindowSubclass(*b, Some(obtn_proc), SUB_OBTN, 0);
+                SetWindowSubclass(*b, Some(keybtn_proc), SUB_KBTN, 0);
+            }
 
             ST.with(|s| {
                 *s.borrow_mut() = Some(SettingsState {
@@ -552,6 +657,12 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     sel_face: -1,
                     sel_size: -1,
                     hk_dismissed: false,
+                    page: Page::General,
+                    general_ctrls,
+                    keys_ctrls,
+                    btn_states: [pg_general, pg_keys, btn_kreset].iter().chain(&key_btns).map(|b| (*b, false, false)).collect(),
+                    capture: None,
+                    key_error: None,
                 })
             });
             0
@@ -567,24 +678,27 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             1
         }
         WM_PAINT => {
-            // 窗口本体只画 banner 的 logo；其余区域由 WM_ERASEBKGND 铺底、控件自绘
+            // 窗口本体只画 banner 的 logo；其余区域由 WM_ERASEBKGND 铺底、控件自绘。
+            // logo_dc 先取出借用再画：BeginPaint 进入内核时会顺带分发其他线程发来、尚未
+            // 处理的 SendMessage，若在借用期间派到子控件处理器里再读 ST 就是双重借用 panic
             if !st_ready() {
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
-            with_st(|s| unsafe {
+            let logo_dc = with_st(|s| s.logo_dc);
+            unsafe {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                if s.logo_dc != 0 {
+                if logo_dc != 0 {
                     let bf = BLENDFUNCTION {
                         BlendOp: AC_SRC_OVER as u8,
                         BlendFlags: 0,
                         SourceConstantAlpha: 255,
                         AlphaFormat: AC_SRC_ALPHA as u8,
                     };
-                    AlphaBlend(hdc, 14, 10, LOGO_SIZE, LOGO_SIZE, s.logo_dc, 0, 0, LOGO_SIZE, LOGO_SIZE, bf);
+                    AlphaBlend(hdc, 14, 10, LOGO_SIZE, LOGO_SIZE, logo_dc, 0, 0, LOGO_SIZE, LOGO_SIZE, bf);
                 }
                 EndPaint(hwnd, &ps);
-            });
+            }
             0
         }
         WM_CTLCOLORSTATIC => {
@@ -593,10 +707,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 let p = theme::palette(app.theme);
                 let ctl = lp as HWND;
                 let id = windows_sys::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(ctl);
-                // 提示语与 banner 标语用次级文字色
-                let sec = id == ST_HINT as i32 || id == ST_TAG as i32;
                 windows_sys::Win32::Graphics::Gdi::SetBkColor(hdc, p.window_bg);
-                windows_sys::Win32::Graphics::Gdi::SetTextColor(hdc, if sec { p.text_sec } else { p.text });
+                windows_sys::Win32::Graphics::Gdi::SetTextColor(hdc, static_text_color(id, p));
                 app.brushes.window_bg
             })
         }
@@ -642,26 +754,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     });
                     return 1;
                 }
-                with_st(|s| {
-                    let (text, kind, hov, down) = if (*di).CtlID == BTN_SAVE {
-                        ("保存", BtnKind::Primary, s.hover_save, s.down_save)
-                    } else {
-                        ("取消", BtnKind::Tonal, s.hover_cancel, s.down_cancel)
-                    };
-                    with_app(|app| unsafe {
-                        theme::draw_button(
-                            (*di).hDC,
-                            (*di).rcItem,
-                            text,
-                            kind,
-                            hov,
-                            down || ((*di).itemState & ODS_SELECTED != 0),
-                            app.theme,
-                            s.font,
-                            BtnAlign::Center,
-                        );
-                    });
-                });
+                draw_button_item(di);
                 return 1;
             }
             DefWindowProcW(hwnd, msg, wp, lp)
@@ -672,6 +765,15 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 apply(hwnd);
             } else if id == BTN_CANCEL {
                 DestroyWindow(hwnd);
+            } else if id == BTN_PAGE_GENERAL {
+                switch_page(hwnd, Page::General);
+            } else if id == BTN_PAGE_KEYS {
+                switch_page(hwnd, Page::Keys);
+            } else if id == BTN_KRESET {
+                reset_keys(hwnd);
+            } else if (KB_BTN_BASE..KB_BTN_BASE + KEYS_ROWS as u32).contains(&id) {
+                // 键位按钮被点击：进入录入
+                begin_capture(hwnd, id - KB_BTN_BASE);
             } else if id == ST_HIDE {
                 // 点击文字标签 = 切换对应勾选框
                 let chk = with_st(|s| s.chk_autohide);
@@ -749,6 +851,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             });
             ST.with(|s| *s.borrow_mut() = None);
             with_app(|app| app.settings_open = false);
+            // 焦点还给当前页的控件（主窗口可见时上面只恢复了前台，焦点仍留在主窗口上）
+            crate::window::refocus_page();
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -886,6 +990,375 @@ unsafe extern "system" fn sbtn_proc(
     DefSubclassProc(hwnd, msg, wp, lp)
 }
 
+// ---------- 快捷键页 ----------
+
+/// STATIC 的文字颜色：提示语、banner 标语、快捷键表的「位置」列与固定键位用次级色；
+/// 快捷键页的提示行在录入被拒时转成警示色
+fn static_text_color(id: i32, p: &theme::Palette) -> COLORREF {
+    let idx = id as u32;
+    let rows = KEYS_ROWS as u32;
+    let sec = id == ST_HINT as i32
+        || id == ST_TAG as i32
+        || (ST_KSCOPE_BASE..ST_KSCOPE_BASE + rows).contains(&idx)
+        || (ST_KFIXED_BASE..ST_KFIXED_BASE + rows).contains(&idx);
+    if id == ST_KHINT as i32 && st_ready() && with_st(|s| s.key_error.is_some()) {
+        p.danger
+    } else if sec {
+        p.text_sec
+    } else {
+        p.text
+    }
+}
+
+/// 修饰键位 → "Ctrl + Alt"（热键录入框与键位按钮的占位共用）
+fn mods_text(mods: u32) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if mods & MOD_CONTROL != 0 {
+        parts.push("Ctrl");
+    }
+    if mods & MOD_ALT != 0 {
+        parts.push("Alt");
+    }
+    if mods & MOD_SHIFT != 0 {
+        parts.push("Shift");
+    }
+    if mods & MOD_WIN != 0 {
+        parts.push("Win");
+    }
+    parts.join(" + ")
+}
+
+fn page_kind(current: Page, this: Page) -> BtnKind {
+    if current == this {
+        BtnKind::Primary
+    } else {
+        BtnKind::Ghost
+    }
+}
+
+/// 按句柄存放的悬停 / 按下位（页切换、恢复默认、键位按钮）
+fn btn_state(s: &SettingsState, hwnd: HWND) -> (bool, bool) {
+    s.btn_states.iter().find(|e| e.0 == hwnd).map(|e| (e.1, e.2)).unwrap_or((false, false))
+}
+
+/// 更新悬停 / 按下位（None = 不改），返回状态是否变化
+fn btn_set(hwnd: HWND, hover: Option<bool>, down: Option<bool>) -> bool {
+    if !st_ready() {
+        return false;
+    }
+    with_st(|s| {
+        let Some(e) = s.btn_states.iter_mut().find(|e| e.0 == hwnd) else {
+            return false;
+        };
+        let before = (e.1, e.2);
+        if let Some(h) = hover {
+            e.1 = h;
+        }
+        if let Some(d) = down {
+            e.2 = d;
+        }
+        before != (e.1, e.2)
+    })
+}
+
+/// 对话框里全部 owner-draw 按钮的绘制：保存 / 取消、页切换、恢复默认、键位按钮
+unsafe fn draw_button_item(di: *const DRAWITEMSTRUCT) {
+    let id = (*di).CtlID;
+    let btn = (*di).hwndItem;
+    let pressed = (*di).itemState & ODS_SELECTED != 0;
+    let theme = with_app(|app| app.theme);
+    // 其余只有键位按钮会走到 owner-draw；未知 ID 直接返回，避免下面按 ID 反推下标时越界
+    let known = matches!(id, BTN_SAVE | BTN_CANCEL | BTN_PAGE_GENERAL | BTN_PAGE_KEYS | BTN_KRESET);
+    if !known && !(KB_BTN_BASE..KB_BTN_BASE + KEYS_ROWS as u32).contains(&id) {
+        return;
+    }
+    // 按钮文字（录入中的占位）要在借用 ST 之前取：WM_GETTEXT 会同步重入按钮子类，
+    // 子类里也要读 ST，RefCell 双重借用会 panic
+    let btn_text = util::get_text(btn);
+    let (text, kind, hov, down) = with_st(|s| {
+        let (hov, down) = btn_state(s, btn);
+        match id {
+            BTN_SAVE => ("保存".to_string(), BtnKind::Primary, s.hover_save, s.down_save),
+            BTN_CANCEL => (
+                // 快捷键页没有可取消的内容，同一个按钮在这页叫「关闭」
+                (if s.page == Page::Keys { "关闭" } else { "取消" }).to_string(),
+                BtnKind::Tonal,
+                s.hover_cancel,
+                s.down_cancel,
+            ),
+            BTN_PAGE_GENERAL => ("常规".to_string(), page_kind(s.page, Page::General), hov, down),
+            BTN_PAGE_KEYS => ("快捷键".to_string(), page_kind(s.page, Page::Keys), hov, down),
+            BTN_KRESET => ("恢复默认".to_string(), BtnKind::Tonal, hov, down),
+            // 键位按钮：录入中显示占位并高亮，平时显示当前键位
+            _ => {
+                let action = keys::ENTRIES[(id - KB_BTN_BASE) as usize].action;
+                let capturing = s.capture == Some(action);
+                let text = if capturing {
+                    btn_text.clone()
+                } else {
+                    with_app(|app| app.cfg.keys.get(action).text())
+                };
+                (text, if capturing { BtnKind::Primary } else { BtnKind::Tonal }, hov, down)
+            }
+        }
+    });
+    theme::draw_button(
+        (*di).hDC,
+        (*di).rcItem,
+        &text,
+        kind,
+        hov,
+        down || pressed,
+        theme,
+        with_st(|s| s.font),
+        BtnAlign::Center,
+    );
+}
+
+/// 页切换 / 恢复默认 / 键位按钮的悬停与按下跟踪（同 sbtn_proc，状态按句柄存放）
+unsafe extern "system" fn obtn_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _d: usize,
+) -> LRESULT {
+    match msg {
+        // 禁止系统在 DRAWITEM 前擦底
+        WM_ERASEBKGND => return 1,
+        WM_MOUSEMOVE => {
+            if btn_set(hwnd, Some(true), None) {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+        }
+        WM_MOUSELEAVE => {
+            btn_set(hwnd, Some(false), Some(false));
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        WM_LBUTTONDOWN => {
+            btn_set(hwnd, None, Some(true));
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        WM_LBUTTONUP => {
+            btn_set(hwnd, None, Some(false));
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+/// 键位按钮的录入：进入录入后接管全部按键——只按修饰键显示占位，按下主键即校验并生效，
+/// Esc 取消，字符消息一律吞掉。未在录入时原样放行。
+///
+/// 只在录入相关的消息上读 ST，其余消息直接交还控件：别的进程发来的 WM_GETOBJECT /
+/// WM_GETTEXT 等属于跨线程 SendMessage，可能在本窗口别处持有 ST 借用时被顺带分发
+/// （BeginPaint 就会这样做），这里一读就是双重借用 panic
+unsafe extern "system" fn keybtn_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _d: usize,
+) -> LRESULT {
+    if !matches!(msg, WM_KILLFOCUS | WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR | WM_PASTE) {
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    if !st_ready() || !with_st(|s| s.capture.is_some()) {
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    match msg {
+        // 点到别处：取消录入（焦点照常转移）
+        WM_KILLFOCUS => end_capture(hwnd),
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wp as u32;
+            if vk == keys::VK_ESCAPE {
+                end_capture(hwnd);
+            } else if hotkey::is_modifier(vk) {
+                SetWindowTextW(hwnd, wide(&format!("{} + …", mods_text(keys::pressed_mods()))).as_ptr());
+            } else {
+                try_bind(hwnd, keys::Binding::new(keys::pressed_mods(), vk));
+            }
+            return 1;
+        }
+        WM_CHAR | WM_SYSCHAR | WM_PASTE => return 1,
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+/// 进入录入：同一时间只录一个，按钮显示占位并取得焦点
+fn begin_capture(dialog: HWND, idx: u32) {
+    if keys::ENTRIES[idx as usize].fixed {
+        return;
+    }
+    with_st(|s| {
+        s.capture = Some(keys::ENTRIES[idx as usize].action);
+        s.key_error = None;
+    });
+    let btn = find_child(dialog, KB_BTN_BASE + idx);
+    unsafe {
+        SetWindowTextW(btn, wide(KEYS_CAPTURING).as_ptr());
+        InvalidateRect(btn, std::ptr::null(), 0);
+        SetFocus(btn);
+    }
+    refresh_key_buttons(dialog);
+    update_key_hint(dialog);
+}
+
+/// 结束录入（取消或已完成）
+fn end_capture(btn: HWND) {
+    if with_st(|s| s.capture.take().is_some()) {
+        unsafe {
+            SetWindowTextW(btn, wide("").as_ptr());
+            InvalidateRect(btn, std::ptr::null(), 0);
+        }
+    }
+}
+
+/// 录到一个组合键：校验通过立即生效并写盘，否则把原因显示在提示行。两种情况都结束录入
+fn try_bind(btn: HWND, b: Binding) {
+    let Some(action) = with_st(|s| s.capture) else {
+        return;
+    };
+    let result = with_st(|s| {
+        // 本窗口里已录入、尚未保存的热键也要避开（保存时会反过来检查）
+        if b == Binding::new(s.hk_mods, s.hk_vk) {
+            return Err(format!("与全局热键（{}）相同：系统会先截走它，软件收不到", b.text()));
+        }
+        with_app(|app| keys::validate(action, b, app.cfg.keys, Binding::new(app.cfg.hotkey_mods, app.cfg.hotkey_vk)))
+    });
+    match result {
+        Ok(()) => with_app(|app| {
+            app.cfg.keys.set(action, b);
+            crate::config::save(&app.cfg);
+        }),
+        Err(msg) => with_st(|s| s.key_error = Some(msg)),
+    }
+    let dialog = with_st(|s| s.hwnd);
+    end_capture(btn);
+    refresh_key_buttons(dialog);
+    update_key_hint(dialog);
+}
+
+/// 提示行：有错误显示原因，否则显示默认提示
+fn update_key_hint(dialog: HWND) {
+    let text = with_st(|s| s.key_error.clone().unwrap_or_else(|| KEYS_HINT_TEXT.to_string()));
+    let st = find_child(dialog, ST_KHINT);
+    unsafe {
+        SetWindowTextW(st, wide(&text).as_ptr());
+        InvalidateRect(st, std::ptr::null(), 0);
+    }
+}
+
+fn refresh_key_buttons(dialog: HWND) {
+    for (i, e) in keys::ENTRIES.iter().enumerate() {
+        if !e.fixed {
+            unsafe { InvalidateRect(find_child(dialog, KB_BTN_BASE + i as u32), std::ptr::null(), 0) };
+        }
+    }
+}
+
+/// 「恢复默认」：全部键位回到默认值并写盘。某个默认键位撞上全局热键（含常规页已录入、
+/// 尚未保存的）时整套不动——那是换键时会被拒绝的状态——原因显示在提示行
+fn reset_keys(dialog: HWND) {
+    with_st(|s| s.capture = None);
+    let result = with_st(|s| {
+        let pending = Binding::new(s.hk_mods, s.hk_vk);
+        with_app(|app| keys::default_bindings(&[pending, Binding::new(app.cfg.hotkey_mods, app.cfg.hotkey_vk)]))
+    });
+    match result {
+        Ok(k) => {
+            with_app(|app| {
+                app.cfg.keys = k;
+                crate::config::save(&app.cfg);
+            });
+            with_st(|s| s.key_error = None);
+        }
+        Err(msg) => with_st(|s| s.key_error = Some(msg)),
+    }
+    refresh_key_buttons(dialog);
+    update_key_hint(dialog);
+}
+
+/// 切页：两页控件整体显示 / 隐藏，底部按钮跟着走，窗口高度按页调整。
+/// 快捷键页的改动录入即生效，没有可保存的内容：「保存」只在常规页出现，取消按钮在
+/// 快捷键页改作「关闭」（两者都是直接关窗口：丢弃常规页未保存的改动，已录入的键位不受影响）
+fn switch_page(hwnd: HWND, page: Page) {
+    let general_page = page == Page::General;
+    let (changed, general_ctrls, keys_ctrls) = with_st(|s| {
+        s.capture = None;
+        if s.page == page {
+            return (false, Vec::new(), Vec::new());
+        }
+        s.page = page;
+        if !general_page {
+            // 「保存」即将隐藏：悬停 / 按下位随之清掉，否则回到常规页时会带着旧的高亮
+            s.hover_save = false;
+            s.down_save = false;
+        }
+        (true, s.general_ctrls.clone(), s.keys_ctrls.clone())
+    });
+    if !changed {
+        refresh_key_buttons(hwnd);
+        return;
+    }
+    // Win32 调用一律放在借用之外：显示/移动控件会同步给对话框发消息，处理器里也要读 ST
+    unsafe {
+        for c in &general_ctrls {
+            ShowWindow(*c, if general_page { SW_SHOW } else { SW_HIDE });
+        }
+        for c in &keys_ctrls {
+            ShowWindow(*c, if general_page { SW_HIDE } else { SW_SHOW });
+        }
+        let row = if general_page { GENERAL_BTN_ROW_Y } else { KEYS_BTN_ROW_Y };
+        MoveWindow(find_child(hwnd, BTN_SAVE), 204, row, 80, 30, 1);
+        MoveWindow(find_child(hwnd, BTN_CANCEL), 292, row, 80, 30, 1);
+        ShowWindow(find_child(hwnd, BTN_SAVE), if general_page { SW_SHOW } else { SW_HIDE });
+        SetWindowTextW(find_child(hwnd, BTN_CANCEL), wide(if general_page { "取消" } else { "关闭" }).as_ptr());
+        for id in [BTN_PAGE_GENERAL, BTN_PAGE_KEYS, BTN_CANCEL] {
+            InvalidateRect(find_child(hwnd, id), std::ptr::null(), 0);
+        }
+        fit_page_height(hwnd, if general_page { GENERAL_CLIENT_H } else { KEYS_CLIENT_H });
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+    refresh_key_buttons(hwnd);
+}
+
+/// 按客户区高度调整窗口：宽度与左边不动；底边超出所在屏幕工作区时整体上移
+unsafe fn fit_page_height(hwnd: HWND, client_h: i32) {
+    let style = (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU) as u32;
+    let mut rc = RECT { left: 0, top: 0, right: 384, bottom: client_h };
+    AdjustWindowRect(&mut rc, style, 0);
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    let mut cur = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetWindowRect(hwnd, &mut cur);
+    let wa = monitor_work_area(hwnd);
+    let y = cur.top.min(wa.bottom - h).max(wa.top);
+    SetWindowPos(hwnd, 0, cur.left, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+/// 窗口所在显示器的工作区。设置窗口跟着主窗口居中，可能落在副屏；按主屏工作区
+/// （SPI_GETWORKAREA）夹回会把副屏上的窗口拽到另一块屏
+unsafe fn monitor_work_area(hwnd: HWND) -> RECT {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..std::mem::zeroed() };
+    if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+        return mi.rcWork;
+    }
+    let mut wa = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut core::ffi::c_void, 0);
+    wa
+}
+
 /// ComboBox 子类：把编辑子控件/下拉列表发到 combo 的 CTLCOLOR 消息转发给
 /// 对话框（combo 挂 DarkMode_Explorer 后不再自动转发，见安装处注释），
 /// 返回值照抄对话框给的画刷
@@ -922,38 +1395,14 @@ unsafe extern "system" fn capture_proc(
             SetWindowTextW(hwnd, wide(&hotkey::text(m0, v0)).as_ptr());
             return 1;
         }
-        let ctrl = (GetKeyState(VK_CONTROL as i32) as i16) < 0;
-        let alt = (GetKeyState(VK_MENU as i32) as i16) < 0;
-        let shift = (GetKeyState(VK_SHIFT as i32) as i16) < 0;
-        let win = (GetKeyState(VK_LWIN as i32) as i16) < 0 || (GetKeyState(VK_RWIN as i32) as i16) < 0;
-        let mut mods = 0u32;
-        if ctrl {
-            mods |= MOD_CONTROL;
+        // 输入法处理掉的按键（vk = VK_PROCESSKEY）不是用户按的键：忽略，继续等真正的按键
+        if vk == keys::VK_PROCESSKEY {
+            return 1;
         }
-        if alt {
-            mods |= MOD_ALT;
-        }
-        if shift {
-            mods |= MOD_SHIFT;
-        }
-        if win {
-            mods |= windows_sys::Win32::UI::Input::KeyboardAndMouse::MOD_WIN;
-        }
+        let mods = keys::pressed_mods();
         if hotkey::is_modifier(vk) {
-            let mut parts = vec![];
-            if ctrl {
-                parts.push("Ctrl");
-            }
-            if alt {
-                parts.push("Alt");
-            }
-            if shift {
-                parts.push("Shift");
-            }
-            if win {
-                parts.push("Win");
-            }
-            SetWindowTextW(hwnd, wide(&format!("{} + …", parts.join(" + "))).as_ptr());
+            // 只按了修饰键：显示占位，等主键
+            SetWindowTextW(hwnd, wide(&format!("{} + …", mods_text(mods))).as_ptr());
             return 1;
         }
         with_st(|s| {
@@ -1104,6 +1553,29 @@ fn apply(hwnd: HWND) {
         };
         return;
     }
+    // 新热键不能与任何应用内快捷键相同：全局热键由系统先截走，那个快捷键就永远收不到
+    let clash = with_app(|app| {
+        keys::ENTRIES
+            .iter()
+            .find(|e| app.cfg.keys.get(e.action) == Binding::new(m, v))
+            .map(|e| e.label)
+    });
+    if let Some(label) = clash {
+        unsafe {
+            MessageBoxW(
+                hwnd,
+                wide(&format!(
+                    "新热键 {} 已是「{}」的快捷键，请先在「快捷键」页为它换一个键。",
+                    hotkey::text(m, v),
+                    label
+                ))
+                .as_ptr(),
+                wide("热键冲突").as_ptr(),
+                0x30,
+            );
+        };
+        return;
+    }
 
     let hk_ok = with_app(|app| {
         if app.cfg.hotkey_mods == m && app.cfg.hotkey_vk == v {
@@ -1155,5 +1627,32 @@ fn apply(hwnd: HWND) {
 fn find_child(parent: HWND, id: u32) -> HWND {
     unsafe {
         windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem(parent, id as i32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 对话框里按 ID 查控件只认 ID，撞号时取 Z 序靠前的那个——「主题：」标签曾与新键位
+    /// 按钮同为 101，录入提示全写到了隐藏的标签上。单个控件的 ID 既不能落进几段连号，
+    /// 彼此也不能重复
+    #[test]
+    fn control_ids_do_not_overlap() {
+        let singles = [
+            ST_LABEL, ED_HOTKEY, CHK_AUTOHIDE, CHK_AUTOSTART, ST_HINT, BTN_SAVE, BTN_CANCEL, RD_LIGHT, RD_DARK,
+            RD_SYSTEM, ST_HIDE, ST_AUTO, ST_TITLE, ST_TAG, ST_RDL, ST_RDD, ST_RDS, ST_EFONT, CB_EFONT, CB_ESIZE,
+            RD_YELLOW, ST_RDY, BTN_PAGE_GENERAL, BTN_PAGE_KEYS, ST_KHINT, BTN_KRESET, ST_THEME,
+        ];
+        let ranges = [KB_BTN_BASE, ST_KSCOPE_BASE, ST_KLABEL_BASE, ST_KFIXED_BASE]
+            .map(|base| base..base + KEYS_ROWS as u32);
+        for &id in &singles {
+            assert!(!ranges.iter().any(|r| r.contains(&id)), "control id {id} falls into an id range");
+        }
+        let mut sorted = singles;
+        sorted.sort_unstable();
+        for pair in sorted.windows(2) {
+            assert_ne!(pair[0], pair[1], "duplicate control id {}", pair[0]);
+        }
     }
 }

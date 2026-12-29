@@ -20,8 +20,7 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
-    VK_DELETE, VK_ESCAPE, VK_LBUTTON, VK_RETURN,
+    GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -46,7 +45,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::Config;
-use crate::{hotkey, notes, settings, todos, tray, theme, util};
+use crate::{hotkey, keys, notes, settings, todos, tray, theme, util};
 
 // ---------- 布局常量 ----------
 
@@ -66,6 +65,11 @@ pub const MSG_DEL_NOTE: u32 = WM_APP + 5;
 pub const MSG_DEL_TODO: u32 = WM_APP + 6;
 pub const MSG_ADD_TODO: u32 = WM_APP + 7;
 pub const MSG_TOGGLE_TODO: u32 = WM_APP + 8;
+pub const MSG_NOTE_PREV: u32 = WM_APP + 9;
+pub const MSG_NOTE_NEXT: u32 = WM_APP + 10;
+pub const MSG_FOCUS_NOTE_LIST: u32 = WM_APP + 11;
+pub const MSG_FOCUS_NOTE_EDITOR: u32 = WM_APP + 12;
+pub const MSG_RENAME_NOTE: u32 = WM_APP + 13;
 
 pub const ID_TODO_INPUT: u32 = 201;
 pub const ID_TODO_ADD: u32 = 202;
@@ -98,7 +102,6 @@ const M_TODO_COLOR: u32 = 2104;       // 「填充底色」入口（弹二级色
 const M_TODO_COLOR_NONE: u32 = 2105;  // 二级菜单：无底色
 const M_TODO_COLOR_BASE: u32 = 2106;  // 二级菜单：色板索引 0..TODO_FILL_N 的首 id
 
-const VK_N: u32 = 0x4E;
 
 // EDIT 控件常用消息（windows-sys 0.52 缺失）
 const EM_GETRECT: u32 = 0x00B2;
@@ -107,6 +110,31 @@ const EM_SETLIMITTEXT: u32 = 0x00C5;
 const EM_SETMARGINS: u32 = 0x00D3;
 const CLR_NONE: COLORREF = 0xFFFF_FFFF;
 const EN_CHANGE: u32 = 0x0300;
+
+// ---------- 快捷键分发 ----------
+//
+// 应用内快捷键的键位表与校验在 keys.rs（设置窗口的「快捷键」页可查看、修改，改完即生效）。
+// 这里只做分发：各控件的按键按「焦点所在位置」查表，命中则投递给主窗口执行，
+// 与鼠标点击走同一条消息路径；未命中交还控件。
+
+/// 快捷键动作 → 主窗口消息（与 Esc / Delete / Enter 的既有做法一致：不在按键处理器里直接执行）
+pub fn post_action(root: HWND, action: keys::Action) {
+    let msg = match action {
+        keys::Action::Hide => MSG_ESC_HIDE,
+        keys::Action::NewNote => MSG_NEW_NOTE,
+        keys::Action::NotePrev => MSG_NOTE_PREV,
+        keys::Action::NoteNext => MSG_NOTE_NEXT,
+        keys::Action::ToNoteList => MSG_FOCUS_NOTE_LIST,
+        keys::Action::ToNoteEditor | keys::Action::OpenNote => MSG_FOCUS_NOTE_EDITOR,
+        keys::Action::RenameNote => MSG_RENAME_NOTE,
+        keys::Action::DeleteNote => MSG_DEL_NOTE,
+        keys::Action::AddTodo => MSG_ADD_TODO,
+        keys::Action::ToggleTodo => MSG_TOGGLE_TODO,
+        keys::Action::DeleteTodo => MSG_DEL_TODO,
+        keys::Action::COUNT => return,
+    };
+    unsafe { PostMessageW(root, msg, 0, 0) };
+}
 
 // ---------- 状态（仅 UI 线程） ----------
 
@@ -156,6 +184,7 @@ pub struct App {
     pub input_line_h: i32,                    // UI 字体行高（输入框控件高度 = 行高）
     pub rename: Option<crate::rename::State>, // 进行中的内联重命名（自管理编辑框）
     pub note_drag: Option<NoteDrag>,          // 笔记列表拖拽排序状态
+    pub swallow_tab_char: bool,               // Shift+Tab 切走焦点后，吞掉紧随其后送达编辑器的 WM_CHAR('\t')
 }
 
 /// 笔记列表拖拽：from = 按下时的行；sx/sy = 按下点；cx/cy = 当前光标（列表客户区
@@ -384,6 +413,7 @@ pub fn init_app(hwnd: HWND, cfg: Config, hicon: isize) {
         input_line_h: 20,
         rename: None,
         note_drag: None,
+        swallow_tab_char: false,
     });
 
     unsafe {
@@ -705,6 +735,27 @@ fn focus_page(app: &App) {
             RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
         );
     }
+}
+
+/// 键盘在笔记页两栏之间挪焦点（Shift+Tab / Enter 经 PostMessage 走到这里）。
+/// 重命名进行中或没有笔记时不挪：重命名编辑框自己持有焦点；无笔记时编辑器只读
+/// 且焦点本来就在列表上
+fn focus_note_list(app: &mut App) {
+    if app.cur_tab == TAB_NOTE && app.rename.is_none() && !app.notes.is_empty() {
+        unsafe { SetFocus(app.note_list) };
+    }
+}
+
+fn focus_note_editor(app: &mut App) {
+    if app.cur_tab == TAB_NOTE && app.rename.is_none() && !app.notes.is_empty() {
+        unsafe { SetFocus(app.editor) };
+    }
+}
+
+/// 设置窗口关闭后把焦点还给当前页的控件：对话框销毁后系统只把激活还给主窗口，
+/// 焦点不会自己回到编辑器，关掉设置就直接打字 / 用快捷键会全部落空
+pub fn refocus_page() {
+    with_app(|app| focus_page(app));
 }
 
 // ---------- 显示 / 隐藏 ----------
@@ -1247,6 +1298,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             PostQuitMessage(0);
             0
         }
+        // 焦点落在主窗口自身（点了页签栏等空白处）时，「通用」的快捷键同样生效
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let pressed = keys::Binding::new(keys::pressed_mods(), wp as u32);
+            match with_app(|app| app.cfg.keys.lookup(keys::Scope::Global, pressed)) {
+                Some(action) => {
+                    post_action(hwnd, action);
+                    0
+                }
+                None => DefWindowProcW(hwnd, msg, wp, lp),
+            }
+        }
         WM_COMMAND => on_command(wp),
         WM_NOTIFY => on_notify(hwnd, wp, lp),
         tray::TRAY_CB => on_tray(hwnd, lp),
@@ -1268,6 +1330,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         MSG_TOGGLE_TODO => {
             with_app(todos::toggle_selected);
+            0
+        }
+        MSG_NOTE_PREV => {
+            with_app(|app| notes::select_relative(app, -1));
+            0
+        }
+        MSG_NOTE_NEXT => {
+            with_app(|app| notes::select_relative(app, 1));
+            0
+        }
+        MSG_FOCUS_NOTE_LIST => {
+            with_app(focus_note_list);
+            0
+        }
+        MSG_FOCUS_NOTE_EDITOR => {
+            with_app(focus_note_editor);
+            0
+        }
+        MSG_RENAME_NOTE => {
+            with_app(notes::begin_rename);
             0
         }
         MSG_DEL_NOTE => {
@@ -1540,11 +1622,15 @@ unsafe extern "system" fn button_subclass(
     _id: usize,
     _d: usize,
 ) -> LRESULT {
-    // Esc 在按钮上同样隐藏窗口（与编辑器/输入框/列表保持一致）
-    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp as u32 == VK_ESCAPE as u32 {
-        let root = GetAncestor(hwnd, GA_ROOT);
-        PostMessageW(root, MSG_ESC_HIDE, 0, 0);
-        return 1;
+    // 「通用」的快捷键（Esc 隐藏、Ctrl+N 新建）在按钮上同样生效，与编辑器 / 输入框 / 列表
+    // 一致：按键只送给有焦点的控件，按钮不查表的话通用操作在这里就是死区
+    if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+        let pressed = keys::Binding::new(keys::pressed_mods(), wp as u32);
+        let action = with_app(|app| app.cfg.keys.lookup(keys::Scope::Global, pressed));
+        if let Some(action) = action {
+            post_action(GetAncestor(hwnd, GA_ROOT), action);
+            return 1;
+        }
     }
     match msg {
         // 禁止系统在 DRAWITEM 前擦底（暗色主题下表现为白色闪烁）
@@ -1653,14 +1739,16 @@ unsafe extern "system" fn child_subclass(
         }
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
             match wp as u32 {
-                13 => {
-                    // VK_RETURN
-                    with_app(|app| crate::rename::commit(app, hwnd));
+                // VK_RETURN / VK_TAB（含 Shift+Tab）：提交，与资源管理器的重命名一致。
+                // Tab 不拦的话会作为字符写进标题（编辑框是多行样式，见 rename::start）；
+                // 随后投给编辑框的 WM_CHAR 因句柄已销毁被系统丢弃
+                13 | keys::VK_TAB => {
+                    with_app(|app| crate::rename::commit_and_refocus(app, hwnd));
                     return 1;
                 }
                 27 => {
                     // VK_ESCAPE
-                    with_app(|app| crate::rename::cancel(app));
+                    with_app(crate::rename::cancel_and_refocus);
                     return 1;
                 }
                 // Shift+Insert 系统粘贴快捷键（无对应字符消息，须在 keydown 拦）
@@ -1901,41 +1989,38 @@ unsafe extern "system" fn child_subclass(
             _ => {}
         }
     }
+    // 被接管的 Tab 紧随其后的 WM_CHAR('\t')：标记置位则吞掉并清零
+    if id == SUB_EDITOR && msg == WM_CHAR && wp as u32 == 0x09 {
+        let swallow = with_app(|app| std::mem::take(&mut app.swallow_tab_char));
+        if swallow {
+            return 1;
+        }
+    }
     if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-        let vk = wp as u32;
-        let root = GetAncestor(hwnd, GA_ROOT);
-        match id {
-            SUB_EDITOR => {
-                if vk == VK_ESCAPE as u32 {
-                    PostMessageW(root, MSG_ESC_HIDE, 0, 0);
-                    return 1;
+        // 焦点所在控件 = 快捷键的生效位置（键位表见 keys.rs）
+        let scope = match id {
+            SUB_EDITOR => Some(keys::Scope::Editor),
+            SUB_NOTE_LIST => Some(keys::Scope::NoteList),
+            SUB_TODO_INPUT => Some(keys::Scope::TodoInput),
+            _ => None,
+        };
+        if let Some(scope) = scope {
+            let vk = wp as u32;
+            let pressed = keys::Binding::new(keys::pressed_mods(), vk);
+            let action = with_app(|app| app.cfg.keys.lookup(scope, pressed));
+            if let Some(action) = action {
+                // Tab 的字符消息由 TranslateMessage 在消息循环里先行投递，按编辑器句柄寻址、
+                // 与焦点无关：焦点挪走后照样送达并插入制表符（还会被自动保存）。
+                // 置标记，交给上面的 WM_CHAR 臂吞掉这一条
+                if id == SUB_EDITOR && vk == keys::VK_TAB {
+                    with_app(|app| app.swallow_tab_char = true);
                 }
-                if vk == VK_N && (GetKeyState(VK_CONTROL as i32) as i16) < 0 {
-                    PostMessageW(root, MSG_NEW_NOTE, 0, 0);
-                    return 1;
-                }
+                post_action(GetAncestor(hwnd, GA_ROOT), action);
+                return 1;
             }
-            SUB_TODO_INPUT => {
-                if vk == VK_ESCAPE as u32 {
-                    PostMessageW(root, MSG_ESC_HIDE, 0, 0);
-                    return 1;
-                }
-                if vk == VK_RETURN as u32 {
-                    PostMessageW(root, MSG_ADD_TODO, 0, 0);
-                    return 1;
-                }
-            }
-            SUB_NOTE_LIST => {
-                if vk == VK_ESCAPE as u32 {
-                    PostMessageW(root, MSG_ESC_HIDE, 0, 0);
-                    return 1;
-                }
-                if vk == VK_DELETE as u32 {
-                    PostMessageW(root, MSG_DEL_NOTE, 0, 0);
-                    return 1;
-                }
-            }
-            _ => {}
+            // 放行的按键顺手清掉可能残留的吞除标记：上一次 Tab 的字符消息若被输入法等
+            // 环节吃掉而没到，标记不能一直留着误吞之后的 Tab
+            with_app(|app| app.swallow_tab_char = false);
         }
     }
     DefSubclassProc(hwnd, msg, wp, lp)

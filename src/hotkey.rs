@@ -45,6 +45,7 @@ pub fn vk_name(vk: u32) -> String {
         0x08 => "Backspace".into(),
         0x09 => "Tab".into(),
         0x0D => "Enter".into(),
+        0x1B => "Esc".into(),
         0x13 => "Pause".into(),
         0x14 => "CapsLock".into(),
         0x20 => "Space".into(),

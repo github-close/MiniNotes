@@ -2,6 +2,7 @@
 
 mod config;
 mod hotkey;
+mod keys;
 mod menu;
 mod notes;
 mod rename;

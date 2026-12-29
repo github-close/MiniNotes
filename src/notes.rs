@@ -10,7 +10,7 @@ use windows_sys::Win32::UI::Controls::{
     CDRF_NOTIFYPOSTPAINT, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS,
     LVM_ENSUREVISIBLE, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETNEXTITEM,
     LVM_HITTEST, LVHITTESTINFO,
-    LVM_INSERTITEMW, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVIS_SELECTED, LVNI_SELECTED,
+    LVM_INSERTITEMW, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVIS_FOCUSED, LVIS_SELECTED, LVNI_SELECTED,
     NMLVCUSTOMDRAW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
@@ -226,13 +226,16 @@ fn lv_set_text(lv: HWND, idx: i32, text: &str) {
 
 fn lv_select(lv: HWND, idx: i32) {
     // 先清空全部再选目标行：列表未挂 LVS_SINGLESEL 时 SETITEMSTATE 对新行
-    // 是"追加"选中，不清旧会留下两行同时高亮（刷新后补选新笔记的场景）
+    // 是"追加"选中，不清旧会留下两行同时高亮（刷新后补选新笔记的场景）。
+    // 焦点位一并挪到目标行：ListView 的方向键从「焦点项」出发而不是选中项，
+    // 只改选中位的话，键盘进入列表后按 ↓ 会跳回旧的焦点行（没有焦点项则跳回首行）
+    let st = LVIS_SELECTED | LVIS_FOCUSED;
     let mut clear: LVITEMW = unsafe { std::mem::zeroed() };
-    clear.stateMask = LVIS_SELECTED; // state = 0 → 去选中；wParam = -1 作用于全部项
+    clear.stateMask = st; // state = 0 → 去选中；wParam = -1 作用于全部项
     unsafe { SendMessageW(lv, LVM_SETITEMSTATE, (-1isize) as usize, &mut clear as *mut _ as LPARAM) };
     let mut item: LVITEMW = unsafe { std::mem::zeroed() };
-    item.stateMask = LVIS_SELECTED;
-    item.state = LVIS_SELECTED;
+    item.stateMask = st;
+    item.state = st;
     unsafe {
         SendMessageW(lv, LVM_SETITEMSTATE, idx as WPARAM, &mut item as *mut _ as LPARAM);
     };
@@ -540,7 +543,8 @@ pub fn ensure_first_run() {
              - 全局热键（默认 Alt + N，可在设置中修改）或左键点托盘图标：唤起 / 隐藏\n\
              - 失焦自动隐藏（可在设置中关闭），Esc 也可隐藏\n\
              - 「待办」页：输入后回车添加，勾选完成，双击编辑，Del 删除\n\
-             - 「笔记」页：自动保存为 exe 旁 data/notes/ 下的 .md 文件\n\
+             - 「笔记」页：自动保存为 exe 旁 data/notes/ 下的 .md 文件；Ctrl+↑/↓ 切换笔记，Shift+Tab 进入左侧列表（↑↓ 选择，Enter 回编辑器，F2 重命名）\n\
+             - 全部快捷键可在「设置 → 快捷键」里查看，点击键位即可改成自己的习惯\n\
              - 数据便携，可直接用其他编辑器打开\n\n\
              删掉这段说明，开始写你的第一条笔记吧。\n",
         );
@@ -665,6 +669,21 @@ pub fn load_by_index(app: &mut App, idx: usize) {
     app.note_dirty = false;
     app.cfg.last_note = app.notes[idx].filename.clone();
     update_title(app);
+}
+
+/// 键盘切到相对当前选中项的第 delta 条笔记（-1 上一条 / +1 下一条），到头停住不回绕。
+/// 编辑器 Ctrl+↑/↓ 走这里：只改列表选中，加载由 LVN_ITEMCHANGED → load_by_index
+/// 的既有链路完成，与鼠标点击、列表方向键同一条路
+pub fn select_relative(app: &mut App, delta: i32) {
+    let idx = lv_selected(app.note_list);
+    if idx < 0 || app.notes.is_empty() {
+        return;
+    }
+    let last = (app.notes.len() - 1) as i32;
+    let target = (idx + delta).clamp(0, last);
+    if target != idx {
+        lv_select(app.note_list, target);
+    }
 }
 
 fn update_title(app: &App) {

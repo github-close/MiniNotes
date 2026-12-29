@@ -183,6 +183,28 @@ pub fn cancel(app: &mut App) {
     }
 }
 
+/// 键盘结束重命名（Enter / Tab 提交、Esc 取消）后把焦点交回宿主列表：持有焦点的编辑框
+/// 被销毁后线程焦点为空，不交回的话之后的 ↑↓ / Enter / Esc 全部落空，键盘操作在重命名
+/// 后中断。失焦提交（commit_if）不走这里——那次焦点本来就正在去别处
+pub fn commit_and_refocus(app: &mut App, edit: HWND) {
+    let host = app.rename.as_ref().map(|s| s.target.lv(app));
+    commit(app, edit);
+    // 非当前编辑框的残余句柄：commit 没有结束重命名，不能把焦点从在用的编辑框手里拿走
+    if app.rename.is_none() {
+        if let Some(lv) = host {
+            unsafe { SetFocus(lv) };
+        }
+    }
+}
+
+pub fn cancel_and_refocus(app: &mut App) {
+    let host = app.rename.as_ref().map(|s| s.target.lv(app));
+    cancel(app);
+    if let Some(lv) = host {
+        unsafe { SetFocus(lv) };
+    }
+}
+
 /// 多行化后的粘贴：读剪贴板文本、滤掉换行（折叠为空格）后插入选区。
 /// 系统原生粘贴会把换行带进多行 EDIT，破坏单行显示；此函数保持与旧单行
 /// EDIT 一致的「粘贴即摊平」行为。EM_REPLACESEL 传 TRUE 保留撤销栈
