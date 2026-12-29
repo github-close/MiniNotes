@@ -45,7 +45,9 @@ if ($Version -ne "") {
     if ($Version -notmatch '^\d+\.\d+\.\d+$') { Die "版本号格式应为 x.y.z：$Version" }
     $newVer = $Version
 } else {
-    $m = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(\d+)\.(\d+)\.(\d+)"')
+    # Cargo.toml 是无 BOM 的 UTF-8（描述是中文）：PowerShell 5.1 的 Get-Content 默认按系统 ANSI
+    # 代码页解码，不显式指定 UTF-8 会把描述读成乱码、再原样写回文件（v0.1.4 就是这样写坏的）
+    $m = [regex]::Match((Get-Content Cargo.toml -Raw -Encoding UTF8), '(?m)^version = "(\d+)\.(\d+)\.(\d+)"')
     if (-not $m.Success) { Die "Cargo.toml 里找不到 version 行" }
     $maj = [int]$m.Groups[1].Value; $min = [int]$m.Groups[2].Value; $pat = [int]$m.Groups[3].Value
     switch ($Bump) {
@@ -97,7 +99,7 @@ if (-not $Confirm) {
 
 # ---------- 执行 ----------
 Step 1 "版本号 → $newVer，构建 release"
-$cargo = Get-Content Cargo.toml -Raw
+$cargo = Get-Content Cargo.toml -Raw -Encoding UTF8
 $cargo = $cargo -replace '(?m)^version = "\d+\.\d+\.\d+"', ("version = `"$newVer`"")
 [IO.File]::WriteAllText("$repo\Cargo.toml", $cargo, (New-Object Text.UTF8Encoding $false))
 cargo build --release
