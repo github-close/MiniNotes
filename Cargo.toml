@@ -2,7 +2,7 @@
 name = "mininotes"
 version = "0.1.4"
 edition = "2021"
-description = "鎵樼洏甯搁┗鏋佺畝渚跨锛氬緟鍔?+ 绗旇"
+description = "托盘常驻极简便签：待办 + 笔记"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
