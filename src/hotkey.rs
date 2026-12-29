@@ -31,11 +31,6 @@ pub fn text(mods: u32, vk: u32) -> String {
     parts.join(" + ")
 }
 
-/// 校验：至少一个修饰键，且主键不能是修饰键本身
-pub fn valid(mods: u32, vk: u32) -> bool {
-    mods != 0 && !is_modifier(vk)
-}
-
 pub fn is_modifier(vk: u32) -> bool {
     matches!(vk, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5 | 0x5B | 0x5C)
 }

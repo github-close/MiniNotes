@@ -540,7 +540,7 @@ pub fn ensure_first_run() {
         let _ = std::fs::write(
             d.join("欢迎使用 MiniNotes.md"),
             "# 欢迎使用 MiniNotes\n\n\
-             - 全局热键（默认 Alt + N，可在设置中修改）或左键点托盘图标：唤起 / 隐藏\n\
+             - 全局热键（默认 Ctrl + Alt + N，可在「设置 → 快捷键」里修改）或左键点托盘图标：唤起 / 隐藏\n\
              - 失焦自动隐藏（可在设置中关闭），Esc 也可隐藏\n\
              - 「待办」页：输入后回车添加，勾选完成，双击编辑，Del 删除\n\
              - 「笔记」页：自动保存为 exe 旁 data/notes/ 下的 .md 文件；Ctrl+↑/↓ 切换笔记，Shift+Tab 进入左侧列表（↑↓ 选择，Enter 回编辑器，F2 重命名）\n\

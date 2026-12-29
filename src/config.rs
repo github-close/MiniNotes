@@ -1,13 +1,12 @@
 use std::path::PathBuf;
 
-use crate::keys::{self, KeyBindings};
+use crate::keys::{self, Binding, KeyBindings};
 use crate::util;
 
 #[derive(Clone)]
 pub struct Config {
-    pub hotkey_mods: u32, // MOD_ALT/MOD_CONTROL/MOD_SHIFT/MOD_WIN 组合，不含 MOD_NOREPEAT
-    pub hotkey_vk: u32,
-    /// 应用内快捷键（每行 `kb_<操作>=<mods>,<vk>`，缺失或非法的行回落默认键位）
+    /// 全部键位（含全局热键：`keys::Action::ShowHide`，落盘为 hotkey_mods / hotkey_vk 两行）。
+    /// 应用内快捷键每行 `kb_<操作>=<mods>,<vk>`，缺失或非法的行回落默认键位
     pub keys: KeyBindings,
     pub auto_hide: bool,
     pub autostart: bool,
@@ -27,9 +26,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            hotkey_mods: 1, // MOD_ALT
-            hotkey_vk: 0x4E, // 'N'
-            keys: KeyBindings::default(),
+            keys: KeyBindings::default(), // 全局热键默认 Ctrl+Alt+N
             auto_hide: true,
             autostart: false,
             theme: "system".into(),
@@ -49,6 +46,13 @@ fn config_path() -> PathBuf {
     util::data_dir().join("config.ini")
 }
 
+impl Config {
+    /// 全局热键（mods 不含 MOD_NOREPEAT，注册时由 hotkey::register 补上）
+    pub fn hotkey(&self) -> Binding {
+        self.keys.hotkey()
+    }
+}
+
 /// 极简 key=value 解析，UTF-8
 pub fn load() -> Config {
     let mut cfg = Config::default();
@@ -66,8 +70,17 @@ pub fn load() -> Config {
             continue;
         }
         match k {
-            "hotkey_mods" => cfg.hotkey_mods = v.parse().unwrap_or(cfg.hotkey_mods),
-            "hotkey_vk" => cfg.hotkey_vk = v.parse().unwrap_or(cfg.hotkey_vk),
+            // 全局热键的两行各改各的，非法的那一行保留原值
+            "hotkey_mods" | "hotkey_vk" => {
+                let Ok(n) = v.parse::<u32>() else { continue };
+                let mut b = cfg.hotkey();
+                if k == "hotkey_mods" {
+                    b.mods = n;
+                } else {
+                    b.vk = n;
+                }
+                cfg.keys.set(keys::Action::ShowHide, b);
+            }
             "auto_hide" => cfg.auto_hide = v != "0",
             "autostart" => cfg.autostart = v != "0",
             "theme" => cfg.theme = v.to_string(),
@@ -94,10 +107,11 @@ pub fn load() -> Config {
 }
 
 pub fn save(cfg: &Config) {
+    let hk = cfg.hotkey();
     let text = format!(
         "hotkey_mods={}\nhotkey_vk={}\nauto_hide={}\nautostart={}\ntheme={}\nwin_x={}\nwin_y={}\nwin_cx={}\nwin_cy={}\nlast_tab={}\nlast_note={}\ned_font={}\ned_size={}\n",
-        cfg.hotkey_mods,
-        cfg.hotkey_vk,
+        hk.mods,
+        hk.vk,
         cfg.auto_hide as u8,
         cfg.autostart as u8,
         cfg.theme,

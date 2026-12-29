@@ -131,7 +131,8 @@ pub fn post_action(root: HWND, action: keys::Action) {
         keys::Action::AddTodo => MSG_ADD_TODO,
         keys::Action::ToggleTodo => MSG_TOGGLE_TODO,
         keys::Action::DeleteTodo => MSG_DEL_TODO,
-        keys::Action::COUNT => return,
+        // 全局热键由系统直接投递 WM_HOTKEY，不经按键分发；COUNT 只是枚举的结尾标记
+        keys::Action::ShowHide | keys::Action::COUNT => return,
     };
     unsafe { PostMessageW(root, msg, 0, 0) };
 }
@@ -909,7 +910,7 @@ unsafe fn paint(hwnd: HWND) {
         if w > 460 {
             SelectObject(mem, app.font);
             SetTextColor(mem, p.text_sec);
-            let hint = format!("{}  呼起 / 隐藏", hotkey::text(app.cfg.hotkey_mods, app.cfg.hotkey_vk));
+            let hint = format!("{}  唤起 / 隐藏", app.cfg.hotkey().text());
             let mut hr = RECT { left: w - 300, top: 0, right: w - 48, bottom: TITLE_H };
             DrawTextW(mem, util::wide(&hint).as_ptr(), -1, &mut hr, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
         }

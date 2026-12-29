@@ -73,29 +73,28 @@ fn main() {
         tray::add(hwnd, hicon, "MiniNotes");
 
         // 全局热键：配置的组合失败时自动降级尝试备选组合，并气泡告知（不阻塞）
-        // 备选：Ctrl+Alt+N → Alt+Q → Ctrl+Alt+Q
+        // 备选：Alt+N → Alt+Q → Ctrl+Alt+Q（默认热键 Ctrl+Alt+N 刚刚失败，不再重复尝试）
         const FALLBACKS: [(u32, u32); 3] = [
-            (2 | 1, 0x4E), // Ctrl+Alt+N
+            (1, 0x4E),     // Alt+N
             (1, 0x51),     // Alt+Q
             (2 | 1, 0x51), // Ctrl+Alt+Q
         ];
         window::with_app(|app| {
-            let (m, v) = (app.cfg.hotkey_mods, app.cfg.hotkey_vk);
-            if hotkey::register(hwnd, m, v) {
+            let hk = app.cfg.hotkey();
+            if hotkey::register(hwnd, hk.mods, hk.vk) {
                 return;
             }
             let mut applied = false;
             for (fm, fv) in FALLBACKS {
                 if hotkey::register(hwnd, fm, fv) {
-                    let old = hotkey::text(m, v);
+                    let old = hk.text();
                     let new = hotkey::text(fm, fv);
-                    app.cfg.hotkey_mods = fm;
-                    app.cfg.hotkey_vk = fv;
+                    app.cfg.keys.set(keys::Action::ShowHide, keys::Binding::new(fm, fv));
                     config::save(&app.cfg);
                     tray::notify(
                         hwnd,
                         "MiniNotes 热键已调整",
-                        &format!("热键 {old} 被其他程序占用，已改用 {new}。可在 托盘右键 → 设置 中修改。"),
+                        &format!("热键 {old} 被其他程序占用，已改用 {new}。可在 托盘右键 → 设置 → 快捷键 中修改。"),
                     );
                     applied = true;
                     break;

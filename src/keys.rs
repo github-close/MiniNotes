@@ -1,6 +1,9 @@
-//! 应用内快捷键的单一来源：有哪些操作、各自在哪个位置生效、默认键位、校验规则，
-//! 以及 config.ini 行的读写。展示与录入在设置窗口的「快捷键」页（settings.rs）；
-//! 按键分发在 window::child_subclass 与待办列表的 wndproc：命中 → 投递给主窗口执行。
+//! 快捷键的单一来源：有哪些操作、各自在哪个位置生效、默认键位、校验规则，以及
+//! config.ini 行的读写。展示与录入在设置窗口的「快捷键」页（settings.rs）。
+//!
+//! 表的第一行是全局热键（`Scope::System`）：向系统注册，任何程序里都生效，落盘为
+//! `hotkey_mods` / `hotkey_vk` 两行。其余是应用内快捷键（`kb_` 行），按键分发在
+//! window::child_subclass 与待办列表的 wndproc：命中 → 投递给主窗口执行。
 //!
 //! 快捷键在按键时才查表，所以改完立即生效，不需要重启或重建控件。
 
@@ -52,9 +55,11 @@ impl Binding {
     }
 }
 
-/// 快捷键生效的位置（= 焦点所在控件）
+/// 快捷键生效的位置（应用内快捷键 = 焦点所在控件）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
+    /// 全局热键：向系统注册，任何程序里都生效，窗口隐藏时也能触发。不参与按键分发
+    System,
     /// 窗口内任何位置都生效
     Global,
     /// 笔记页的正文编辑器
@@ -71,6 +76,7 @@ impl Scope {
     /// 设置页上「位置」一列的文案
     pub fn caption(self) -> &'static str {
         match self {
+            Scope::System => "全局",
             Scope::Global => "通用",
             Scope::Editor => "编辑器",
             Scope::NoteList => "笔记列表",
@@ -82,6 +88,8 @@ impl Scope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Action {
+    /// 全局热键：唤起 / 隐藏主窗口
+    ShowHide,
     Hide,
     NewNote,
     NotePrev,
@@ -101,6 +109,7 @@ impl Action {
     /// config.ini 行里的名字（`kb_<id>=<mods>,<vk>`）
     fn id(self) -> &'static str {
         match self {
+            Action::ShowHide => "show_hide",
             Action::Hide => "hide",
             Action::NewNote => "new_note",
             Action::NotePrev => "note_prev",
@@ -119,6 +128,7 @@ impl Action {
 
     fn from_id(s: &str) -> Option<Action> {
         Some(match s {
+            "show_hide" => Action::ShowHide,
             "hide" => Action::Hide,
             "new_note" => Action::NewNote,
             "note_prev" => Action::NotePrev,
@@ -145,8 +155,9 @@ pub struct Entry {
     pub default: Binding,
 }
 
-/// 全部操作，按设置页上的显示顺序排列
+/// 全部操作，按设置页上的显示顺序排列。第一行是全局热键，其余按位置分组
 pub static ENTRIES: [Entry; Action::COUNT as usize] = [
+    Entry { action: Action::ShowHide, label: "唤起 / 隐藏窗口", scope: Scope::System, fixed: false, default: Binding::new(MOD_CONTROL | MOD_ALT, VK_N) },
     Entry { action: Action::Hide, label: "隐藏窗口", scope: Scope::Global, fixed: true, default: Binding::new(0, VK_ESCAPE) },
     Entry { action: Action::NewNote, label: "新建笔记", scope: Scope::Global, fixed: false, default: Binding::new(MOD_CONTROL, VK_N) },
     Entry { action: Action::NotePrev, label: "上一条笔记", scope: Scope::Editor, fixed: false, default: Binding::new(MOD_CONTROL, VK_UP) },
@@ -180,21 +191,29 @@ impl KeyBindings {
         self.0[action as usize]
     }
 
+    /// 全局热键（表的第一行）
+    pub fn hotkey(self) -> Binding {
+        self.get(Action::ShowHide)
+    }
+
     pub fn set(&mut self, action: Action, b: Binding) {
         self.0[action as usize] = b;
     }
 
     /// 在 scope 处按下 b 会触发的操作。修饰键精确匹配（Ctrl+Shift+↓ 不算 Ctrl+↓）；
-    /// 「通用」的操作在任何位置都生效。没有则 None，按键交还控件
+    /// 「通用」的操作在任何位置都生效。没有则 None，按键交还控件。
+    /// 全局热键由系统截走、不经过这里，所以永远不会被查到
     pub fn lookup(self, scope: Scope, b: Binding) -> Option<Action> {
         ENTRIES
             .iter()
+            .filter(|e| e.scope != Scope::System)
             .find(|e| (e.scope == scope || e.scope == Scope::Global) && self.0[e.action as usize] == b)
             .map(|e| e.action)
     }
 }
 
-/// 当前按下的修饰键（与线程消息队列同步的状态，即产生当前这条按键时的状态）
+/// 当前按下的修饰键（与线程消息队列同步的状态，即产生当前这条按键时的状态）。按键分发与
+/// 设置页的录入都用它：按的是哪一下键，就看那一下产生时按着哪些修饰键，修饰键松得再快也不受影响
 pub fn pressed_mods() -> u32 {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT};
     unsafe {
@@ -216,9 +235,10 @@ pub fn pressed_mods() -> u32 {
     }
 }
 
-/// 两个位置是否会同时听到同一个键：同一位置，或其中一个是「通用」
+/// 两个位置是否会同时听到同一个键：同一位置，或其中一个是「通用」。全局热键由系统
+/// 先截走，与所有位置互斥
 fn scopes_overlap(a: Scope, b: Scope) -> bool {
-    a == b || a == Scope::Global || b == Scope::Global
+    a == b || a == Scope::Global || b == Scope::Global || a == Scope::System || b == Scope::System
 }
 
 fn is_f_key(vk: u32) -> bool {
@@ -261,17 +281,25 @@ fn edit_command(b: Binding) -> bool {
 }
 
 /// 给操作换键前的校验。通过返回 Ok；不通过返回给用户看的一句话原因。
-/// `keys` 是其余操作的当前键位（用来查冲突），`global` 是全局热键
-pub fn validate(action: Action, b: Binding, keys: KeyBindings, global: Binding) -> Result<(), String> {
+/// `keys` 是当前的全部键位（含全局热键），用来查冲突
+pub fn validate(action: Action, b: Binding, keys: KeyBindings) -> Result<(), String> {
     let e = entry(action);
     if e.fixed {
         return Err("这个键是固定的，不能修改".into());
     }
-    if b == global {
-        return Err(format!("与全局热键（{}）相同：系统会先截走它，软件收不到", b.text()));
-    }
-    if b.mods & MOD_WIN != 0 {
-        return Err("不支持 Win 键".into());
+    if e.scope == Scope::System {
+        // 全局热键由系统截走，不经过编辑器 / 列表：只要求带修饰键，Win 键也可以用
+        if b.mods == 0 {
+            return Err("全局热键需包含 Ctrl / Alt / Shift / Win 至少一个修饰键".into());
+        }
+    } else {
+        let global = keys.hotkey();
+        if b == global {
+            return Err(format!("与全局热键（{}）相同：系统会先截走它，软件收不到", b.text()));
+        }
+        if b.mods & MOD_WIN != 0 {
+            return Err("不支持 Win 键".into());
+        }
     }
     if hotkey::is_modifier(b.vk) {
         return Err("需要一个主键".into());
@@ -288,10 +316,13 @@ pub fn validate(action: Action, b: Binding, keys: KeyBindings, global: Binding) 
     // 冲突检查放在位置规则之前：「Esc 已用于隐藏窗口」比「编辑器里需带 Ctrl/Alt」更说到点子上
     for o in ENTRIES.iter() {
         if o.action != action && scopes_overlap(e.scope, o.scope) && keys.get(o.action) == b {
-            return Err(format!("{} 已用于「{}」", b.text(), o.label));
+            // 给全局热键换键时点明后果：撞上的那个应用内快捷键会失效
+            let why = if e.scope == Scope::System { "：系统会先截走它，软件收不到" } else { "" };
+            return Err(format!("{} 已用于「{}」{}", b.text(), o.label, why));
         }
     }
     match e.scope {
+        Scope::System => {} // 修饰键的要求已在前面查过
         // 「通用」的操作在编辑器里也会触发，所以按编辑器的规则约束
         Scope::Editor | Scope::Global => {
             let ctrl_or_alt = b.mods & (MOD_CONTROL | MOD_ALT) != 0;
@@ -322,11 +353,16 @@ pub fn validate(action: Action, b: Binding, keys: KeyBindings, global: Binding) 
     Ok(())
 }
 
-/// 解析一行 `kb_<id>` / `<mods>,<vk>`。固定项、未知名字、非法数值（含越界的 vk）一律
-/// 返回 None（调用方保留默认值）；mods 只保留 Ctrl / Alt / Shift / Win 四位
+/// 键位是否以 `kb_<id>` 行落盘：固定项是常量；全局热键走 hotkey_mods / hotkey_vk 两行
+fn persisted(e: &Entry) -> bool {
+    !e.fixed && e.scope != Scope::System
+}
+
+/// 解析一行 `kb_<id>` / `<mods>,<vk>`。固定项、全局热键、未知名字、非法数值（含越界的 vk）
+/// 一律返回 None（调用方保留默认值）；mods 只保留 Ctrl / Alt / Shift / Win 四位
 pub fn parse_line(key: &str, value: &str) -> Option<(Action, Binding)> {
     let action = Action::from_id(key.strip_prefix("kb_")?)?;
-    if entry(action).fixed {
+    if !persisted(entry(action)) {
         return None;
     }
     let (m, v) = value.trim().split_once(',')?;
@@ -338,28 +374,28 @@ pub fn parse_line(key: &str, value: &str) -> Option<(Action, Binding)> {
     Some((action, Binding::new(mods, vk)))
 }
 
-/// 「恢复默认」用的整套默认键位。`reserved` 是不能被占用的组合——当前全局热键，以及
-/// 设置窗口里已录入、尚未保存的新热键。某个默认键位恰好撞上时返回 Err：这是换键时
-/// `validate` 会拒绝的状态，恢复默认不能绕过去
-pub fn default_bindings(reserved: &[Binding]) -> Result<KeyBindings, String> {
-    for r in reserved {
-        for e in ENTRIES.iter().filter(|e| !e.fixed) {
-            if e.default == *r {
-                return Err(format!(
-                    "「{}」的默认键位 {} 与全局热键相同：先修改全局热键，再恢复默认",
-                    e.label,
-                    r.text()
-                ));
-            }
+/// 「恢复默认」在默认热键被占用时用的键位：应用内操作全部回到默认，全局热键保持 `hotkey`
+/// 不变。某个默认键位恰好与它相同时返回 Err——这是换键时 `validate` 会拒绝的状态，恢复默认
+/// 不能绕过去。默认热键能注册时不需要这一步：整套就是 `KeyBindings::default()`
+pub fn default_bindings(hotkey: Binding) -> Result<KeyBindings, String> {
+    for e in ENTRIES.iter().filter(|e| persisted(e)) {
+        if e.default == hotkey {
+            return Err(format!(
+                "「{}」的默认键位 {} 与全局热键相同：先修改全局热键，再恢复默认",
+                e.label,
+                hotkey.text()
+            ));
         }
     }
-    Ok(KeyBindings::default())
+    let mut k = KeyBindings::default();
+    k.set(Action::ShowHide, hotkey);
+    Ok(k)
 }
 
-/// 写入 config.ini 的行：只写可修改的操作（固定项是常量）
+/// 写入 config.ini 的行：只写以 `kb_` 行落盘的操作（固定项是常量，全局热键另有两行）
 pub fn config_lines(keys: KeyBindings) -> String {
     let mut s = String::new();
-    for e in ENTRIES.iter().filter(|e| !e.fixed) {
+    for e in ENTRIES.iter().filter(|e| persisted(e)) {
         let b = keys.get(e.action);
         s.push_str(&format!("kb_{}={},{}\n", e.action.id(), b.mods, b.vk));
     }
@@ -379,8 +415,8 @@ mod tests {
     }
 
     fn check(a: Action, b: Binding) -> Result<(), String> {
-        // 全局热键取默认的 Alt+N
-        validate(a, b, KeyBindings::default(), kb(A, VK_N))
+        // 默认键位，全局热键即默认的 Ctrl+Alt+N
+        validate(a, b, KeyBindings::default())
     }
 
     fn rejected(a: Action, b: Binding) -> String {
@@ -389,8 +425,9 @@ mod tests {
 
     #[test]
     fn defaults_are_the_shipped_keys() {
-        let k = KeyBindings::default();
-        let t = |a: Action| k.get(a).text();
+        let t = |a: Action| KeyBindings::default().get(a).text();
+        assert_eq!(t(Action::ShowHide), "Ctrl + Alt + N");
+        assert_eq!(KeyBindings::default().hotkey().text(), "Ctrl + Alt + N");
         assert_eq!(t(Action::Hide), "Esc");
         assert_eq!(t(Action::NewNote), "Ctrl + N");
         assert_eq!(t(Action::NotePrev), "Ctrl + Up");
@@ -421,6 +458,10 @@ mod tests {
         assert_eq!(k.lookup(Scope::TodoList, kb(0, VK_DELETE)), Some(Action::DeleteTodo));
         assert_eq!(k.lookup(Scope::TodoInput, kb(0, VK_ENTER)), Some(Action::AddTodo));
         assert_eq!(k.lookup(Scope::NoteList, kb(0, VK_ENTER)), Some(Action::OpenNote));
+        // 全局热键由系统截走，任何位置都查不到它
+        for scope in [Scope::System, Scope::Global, Scope::Editor, Scope::NoteList, Scope::TodoInput, Scope::TodoList] {
+            assert_eq!(k.lookup(scope, kb(A | C, VK_N)), None, "{scope:?}");
+        }
     }
 
     #[test]
@@ -451,7 +492,7 @@ mod tests {
 
     #[test]
     fn rejects_global_hotkey_win_modifier_only_and_system_combos() {
-        assert!(rejected(Action::NoteNext, kb(A, VK_N)).contains("全局热键"));
+        assert!(rejected(Action::NoteNext, kb(A | C, VK_N)).contains("全局热键"));
         assert!(rejected(Action::NoteNext, kb(MOD_WIN | C, VK_N)).contains("Win"));
         assert!(rejected(Action::NoteNext, kb(C, 0x11)).contains("主键"));
         assert!(rejected(Action::NoteNext, kb(A, VK_F4)).contains("系统占用"));
@@ -530,14 +571,43 @@ mod tests {
     }
 
     #[test]
+    fn global_hotkey_needs_a_modifier_and_may_use_win() {
+        assert!(check(Action::ShowHide, kb(MOD_WIN | C, 0x4B)).is_ok());
+        assert!(check(Action::ShowHide, kb(S, 0x51)).is_ok());
+        // 录成当前的值也算通过
+        assert!(check(Action::ShowHide, kb(A | C, VK_N)).is_ok());
+        assert_eq!(rejected(Action::ShowHide, kb(0, 0x4B)), "全局热键需包含 Ctrl / Alt / Shift / Win 至少一个修饰键");
+        assert!(rejected(Action::ShowHide, kb(C, 0x11)).contains("主键"));
+        assert!(rejected(Action::ShowHide, kb(A, VK_PROCESSKEY)).contains("输入法"));
+        // 注册成全局热键会让别的窗口也关不掉 / 切不了，事先拦住
+        for b in [kb(A, VK_F4), kb(A, VK_TAB), kb(A | S, VK_TAB), kb(C, VK_ESCAPE)] {
+            assert!(rejected(Action::ShowHide, b).contains("系统占用"), "{}", b.text());
+        }
+    }
+
+    #[test]
+    fn global_hotkey_cannot_take_an_in_app_shortcut() {
+        // 应用内快捷键被系统截走就失效了，任何位置的都不行
+        let why = rejected(Action::ShowHide, kb(C, VK_N));
+        assert!(why.contains("新建笔记") && why.contains("系统会先截走"), "{why}");
+        assert!(rejected(Action::ShowHide, kb(C, VK_UP)).contains("上一条笔记"));
+        assert!(check(Action::ShowHide, kb(A | C, VK_N)).is_ok());
+        // 反过来跟着热键走：改掉热键后，旧组合键就可以分给应用内操作，新组合键不行
+        let mut k = KeyBindings::default();
+        k.set(Action::ShowHide, kb(A, 0x51));
+        assert!(validate(Action::NoteNext, kb(A | C, VK_N), k).is_ok());
+        assert!(validate(Action::NoteNext, kb(A, 0x51), k).unwrap_err().contains("全局热键"));
+    }
+
+    #[test]
     fn config_lines_round_trip() {
         let mut k = KeyBindings::default();
         k.set(Action::NoteNext, kb(C, VK_NEXT));
         let text = config_lines(k);
         assert!(text.contains("kb_note_next=2,34\n"), "{text}");
         assert!(text.contains("kb_new_note=2,78\n"), "{text}");
-        // 固定项不写盘
-        assert!(!text.contains("kb_hide=") && !text.contains("kb_add_todo="), "{text}");
+        // 固定项与全局热键不写盘（热键走 hotkey_mods / hotkey_vk）
+        assert!(!text.contains("kb_hide=") && !text.contains("kb_add_todo=") && !text.contains("kb_show_hide="), "{text}");
         let mut back = KeyBindings::default();
         for line in text.lines() {
             let (key, value) = line.split_once('=').unwrap();
@@ -556,6 +626,7 @@ mod tests {
             ("kb_nope", "2,34"),        // 未知名字
             ("kb_hide", "2,34"),        // 固定项
             ("kb_add_todo", "2,34"),    // 固定项
+            ("kb_show_hide", "2,78"),   // 全局热键不读 kb_ 行
             ("note_next", "2,34"),      // 缺前缀
             ("kb_note_next", "2,17"),   // 修饰键当主键（0x11 = VK_CONTROL）
             ("kb_note_next", "2,0"),    // vk 越界
@@ -585,14 +656,15 @@ mod tests {
     }
 
     #[test]
-    fn reset_refuses_defaults_that_clash_with_the_global_hotkey() {
-        // 默认热键 Alt+N 不与任何默认键位相同
-        assert_eq!(default_bindings(&[kb(A, VK_N)]), Ok(KeyBindings::default()));
-        assert!(default_bindings(&[kb(A, 0x51)]).is_ok());
-        // 全局热键是 Ctrl+N 时撞上「新建笔记」的默认键位：整套不动，说明是哪个操作
-        let err = default_bindings(&[kb(C, VK_N)]).expect_err("Ctrl+N is NewNote's default");
+    fn reset_fallback_keeps_the_hotkey_and_refuses_defaults_that_clash_with_it() {
+        // 默认热键被占用、只能保持现值时：应用内键位回到默认，热键不动
+        let k = default_bindings(kb(A | C, VK_N)).unwrap();
+        assert_eq!(k.hotkey(), kb(A | C, VK_N));
+        assert_eq!(k.get(Action::NoteNext), kb(C, VK_DOWN));
+        // 现热键是 Ctrl+N 时撞上「新建笔记」的默认键位：整套不动，说明是哪个操作
+        let err = default_bindings(kb(C, VK_N)).expect_err("Ctrl+N is NewNote's default");
         assert!(err.contains("新建笔记") && err.contains("全局热键"), "{err}");
-        // 常规页已录入、尚未保存的新热键同样算数
-        assert!(default_bindings(&[kb(A, VK_N), kb(0, VK_F2)]).is_err());
+        // 传进来的就是默认热键时，整套即默认
+        assert_eq!(default_bindings(kb(A | C, VK_N)), Ok(KeyBindings::default()));
     }
 }

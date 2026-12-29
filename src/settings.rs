@@ -28,16 +28,16 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_OWNERDRAW,
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect,
-    LoadCursorW, MessageBoxW, RegisterClassW, SendMessageW, SetForegroundWindow,
+    LoadCursorW, RegisterClassW, SendMessageW, SetForegroundWindow,
     SetWindowTextW, ShowWindow, SW_SHOW, SW_HIDE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
     MoveWindow,
     SystemParametersInfoW, SPI_GETWORKAREA,
     WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_CTLCOLORSTATIC, WM_CTLCOLOREDIT, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_MEASUREITEM,
     WM_PAINT, WM_KILLFOCUS, WM_SYSCHAR,
-    BM_CLICK, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SYSKEYDOWN, WS_GROUP,
+    BM_CLICK, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_GROUP,
     WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    ES_MULTILINE, WM_PASTE,
+    WM_PASTE,
     LoadImageW, GetSystemMetrics, IMAGE_ICON, LR_SHARED, WM_SETICON,
     SM_CXICON, SM_CYICON, SM_CXSMICON, SM_CYSMICON,
     WNDCLASSW, IDC_ARROW,
@@ -55,11 +55,10 @@ use crate::hotkey;
 
 const SET_CLASS: &str = "MiniNotesSettingsWnd";
 
-const ST_LABEL: u32 = 1;
-const ED_HOTKEY: u32 = 2;
+// 控件 ID。1 / 2 / 5 原是常规页的「全局热键：」标签、录入框与输入说明，全局热键挪进
+// 快捷键页的键位表后随之删除，编号留空
 const CHK_AUTOHIDE: u32 = 3;
 const CHK_AUTOSTART: u32 = 4;
-const ST_HINT: u32 = 5;
 const BTN_SAVE: u32 = 6;
 const BTN_CANCEL: u32 = 7;
 const RD_LIGHT: u32 = 8;
@@ -85,22 +84,20 @@ const BTN_PAGE_GENERAL: u32 = 23;
 const BTN_PAGE_KEYS: u32 = 24;
 const ST_KHINT: u32 = 25;
 const BTN_KRESET: u32 = 26;
-// 常规页「主题：」标签。此前写作 ST_LABEL + 100（= 101），与键位按钮 KB_BTN_BASE + 1 撞号：
+// 常规页「主题：」标签。此前按「标签 ID + 100」编号成 101，与键位按钮 KB_BTN_BASE + 1 撞号：
 // 按 ID 查控件只认 ID、取 Z 序靠前的那个，录入提示被写到了这个隐藏的标签上
 const ST_THEME: u32 = 27;
-// 快捷键表格的行控件，ID = 基址 + keys::ENTRIES 下标。单个控件的 ID 不得落进这几段
-// （control_ids_do_not_overlap 守着）
+// 快捷键表格的行控件，ID = 基址 + keys::ENTRIES 下标（第一行是全局热键）。单个控件的 ID
+// 不得落进这几段（control_ids_do_not_overlap 守着）
 const KB_BTN_BASE: u32 = 100; // 可修改操作的键位按钮
 const ST_KSCOPE_BASE: u32 = 200; // 「位置」列
 const ST_KLABEL_BASE: u32 = 300; // 「操作」列
 const ST_KFIXED_BASE: u32 = 400; // 固定项的键位文字
-const SUB_CAPTURE: usize = 10;
 const SUB_SBTN: usize = 11;
 const SUB_COMBO: usize = 12;
 const SUB_OBTN: usize = 13; // 页切换 / 恢复默认 / 键位按钮的悬停跟踪
 const SUB_KBTN: usize = 14; // 键位按钮的录入
 const SS_NOTIFY: u32 = 0x0100; // windows-sys 0.52 缺失
-const EM_SETRECT: u32 = 0x00B3; // windows-sys 0.52 缺失：设置 EDIT 格式矩形
 
 // 品牌 banner：设置窗口顶部的 logo（assets/brand/settings-logo.bin，
 // 由 make_settings_logo.py 从 symbol-color.svg 离线生成——预乘 BGRA、自底向上，
@@ -109,10 +106,10 @@ const LOGO_SIZE: i32 = 42;
 const BANNER_SHIFT: i32 = 56;
 static LOGO_BIN: &[u8] = include_bytes!("../assets/brand/settings-logo.bin");
 
-// 两页各自的客户区高度与底部按钮行（客户区坐标）。常规页沿用原布局；
-// 快捷键页是一张 KEYS_ROWS 行 × 26px 的表：位置 | 操作 | 键位
-const GENERAL_CLIENT_H: i32 = 258 + BANNER_SHIFT;
-const GENERAL_BTN_ROW_Y: i32 = 214 + BANNER_SHIFT;
+// 两页各自的客户区高度与底部按钮行（客户区坐标）。
+// 快捷键页是一张 KEYS_ROWS 行 × 26px 的表：位置 | 操作 | 键位（第一行是全局热键）
+const GENERAL_CLIENT_H: i32 = 186 + BANNER_SHIFT;
+const GENERAL_BTN_ROW_Y: i32 = 142 + BANNER_SHIFT;
 const KEYS_TOP: i32 = BANNER_SHIFT + 12;
 const KEYS_ROW_H: i32 = 26;
 const KEYS_ROWS: i32 = keys::Action::COUNT as i32;
@@ -126,6 +123,9 @@ const KEYS_BTN_ROW_Y: i32 = KEYS_HINT_Y + KEYS_HINT_H + 10;
 const KEYS_CLIENT_H: i32 = KEYS_BTN_ROW_Y + 30 + 14;
 const KEYS_HINT_TEXT: &str = "点击键位后按下新的组合键，立即生效；Esc 取消录入。列表内用方向键移动选择。";
 const KEYS_CAPTURING: &str = "按下组合键…";
+// 录入时只收到修饰键、修饰键都松开了还没收到主键：多半是那个组合键已被别的程序注册成全局
+// 热键，系统直接截走（录的一方永远收不到主键）
+const KEYS_NOTE_NO_MAIN: &str = "没有收到主键。如果刚按过组合键，它可能已被其他程序占用（系统会直接截走）";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -138,8 +138,6 @@ struct SettingsState {
     owner: HWND,
     chk_autohide: HWND,
     chk_autostart: HWND,
-    hk_mods: u32,
-    hk_vk: u32,
     font: isize,
     font_title: isize,
     logo_dc: isize,
@@ -153,7 +151,7 @@ struct SettingsState {
     sel_face: i32,
     sel_size: i32,
     // 打开设置时停用了全局热键（否则当前已注册的组合键会被系统拦截去切换主窗口，
-    // 输入框永远捕获不到最后那个主键）。关闭时按此标记恢复注册
+    // 键位按钮永远收不到最后那个主键）。关闭时按此标记恢复注册
     hk_dismissed: bool,
     page: Page,
     // 两页各自的控件（切页时整体显示/隐藏）；页切换按钮与关闭按钮（常规页叫「取消」）常驻，
@@ -313,7 +311,7 @@ pub fn open(owner: HWND) {
 
         let style = (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU) as u32;
         // 宽 384：主题行要放下四个单选钮（浅色/暗色/浅黄/跟随系统）
-        let mut rc = RECT { left: 0, top: 0, right: 384, bottom: 258 + BANNER_SHIFT };
+        let mut rc = RECT { left: 0, top: 0, right: 384, bottom: GENERAL_CLIENT_H };
         AdjustWindowRect(&mut rc, style, 0);
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
 
@@ -354,8 +352,8 @@ pub fn open(owner: HWND) {
         // 会用旧配置把主窗口藏回托盘（关掉设置后看起来就是"窗口自己消失了"）
         with_app(|app| {
             app.settings_open = true;
-            // 录入期间停用全局热键：已注册的组合键会被 RegisterHotKey 系统级拦截，
-            // 最后的主键到不了输入框（捕获停在半截），还会触发 toggle_main 把主窗口切走
+            // 打开期间停用全局热键：已注册的组合键会被 RegisterHotKey 系统级拦截，
+            // 最后的主键到不了键位按钮（录入停在半截），还会触发 toggle_main 把主窗口切走
             hotkey::unregister(app.hwnd);
             with_st(|s| s.hk_dismissed = true);
         });
@@ -371,9 +369,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             let cs = lp as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
             let owner = (*cs).hwndParent;
             let dark = with_app(|app| app.theme.is_dark());
-            let (m, v, auto_hide, theme_mode) = with_app(|app| {
-                (app.cfg.hotkey_mods, app.cfg.hotkey_vk, app.cfg.auto_hide, app.cfg.theme.clone())
-            });
+            let (auto_hide, theme_mode) = with_app(|app| (app.cfg.auto_hide, app.cfg.theme.clone()));
             let (ed_face, ed_size) =
                 with_app(|app| (app.cfg.ed_font.clone(), app.cfg.ed_size));
             let autost = autostart_on();
@@ -460,68 +456,59 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             let tag_text = format!("托盘常驻的极简便签 · v{}", env!("CARGO_PKG_VERSION"));
             let st_tag = mk("STATIC", &tag_text, WS_CHILD | WS_VISIBLE, 66, 38, 176, 16, ST_TAG);
 
-            let st_label = mk("STATIC", "全局热键：", WS_CHILD | WS_VISIBLE, 14, 16 + BANNER_SHIFT, 62, 18, ST_LABEL);
-            let ed = mk("EDIT", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE as u32, 80, 12 + BANNER_SHIFT, 172, 24, ED_HOTKEY);
-            // 输入说明紧跟热键输入框，而不是挂在最底部
-            let st_hint = mk(
-                "STATIC",
-                "点击热键输入框后按下组合键即可录入（如 Alt+N）。\n热键需包含 Ctrl / Alt / Shift / Win 至少一个修饰键。",
-                WS_CHILD | WS_VISIBLE,
-                14, 42 + BANNER_SHIFT, 360, 36,
-                ST_HINT,
-            );
-            let st_theme = mk("STATIC", "主题：", WS_CHILD | WS_VISIBLE, 14, 88 + BANNER_SHIFT, 62, 18, ST_THEME);
+            // 常规页：主题 / 失焦隐藏 / 开机自启 / 编辑器字体。全局热键在快捷键页的键位表里
+            let st_theme = mk("STATIC", "主题：", WS_CHILD | WS_VISIBLE, 14, 16 + BANNER_SHIFT, 62, 18, ST_THEME);
             // 单选钮只留圆圈、文字由 STATIC 承担：系统自绘的单选/复选文字颜色
             // 不受 WM_CTLCOLORSTATIC 控制，暗色下会隐入背景（与下方复选框同理）；
             // SS_NOTIFY 让点击文字也能切换对应单选钮
-            let rd_light = mk("BUTTON", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON as u32 | WS_GROUP as u32, 80, 86 + BANNER_SHIFT, 18, 18, RD_LIGHT);
-            let rd_dark = mk("BUTTON", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON as u32, 148, 86 + BANNER_SHIFT, 18, 18, RD_DARK);
-            let rd_yellow = mk("BUTTON", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON as u32, 216, 86 + BANNER_SHIFT, 18, 18, RD_YELLOW);
-            let rd_system = mk("BUTTON", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON as u32, 284, 86 + BANNER_SHIFT, 18, 18, RD_SYSTEM);
-            let st_rdl = mk("STATIC", "浅色", WS_CHILD | WS_VISIBLE | SS_NOTIFY, 102, 87 + BANNER_SHIFT, 40, 18, ST_RDL);
-            let st_rdd = mk("STATIC", "暗色", WS_CHILD | WS_VISIBLE | SS_NOTIFY, 170, 87 + BANNER_SHIFT, 40, 18, ST_RDD);
-            let st_rdy = mk("STATIC", "浅黄", WS_CHILD | WS_VISIBLE | SS_NOTIFY, 238, 87 + BANNER_SHIFT, 40, 18, ST_RDY);
-            let st_rds = mk("STATIC", "跟随系统", WS_CHILD | WS_VISIBLE | SS_NOTIFY, 306, 87 + BANNER_SHIFT, 62, 18, ST_RDS);
+            let rd_light = mk("BUTTON", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON as u32 | WS_GROUP as u32, 80, 14 + BANNER_SHIFT, 18, 18, RD_LIGHT);
+            let rd_dark = mk("BUTTON", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON as u32, 148, 14 + BANNER_SHIFT, 18, 18, RD_DARK);
+            let rd_yellow = mk("BUTTON", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON as u32, 216, 14 + BANNER_SHIFT, 18, 18, RD_YELLOW);
+            let rd_system = mk("BUTTON", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON as u32, 284, 14 + BANNER_SHIFT, 18, 18, RD_SYSTEM);
+            let st_rdl = mk("STATIC", "浅色", WS_CHILD | WS_VISIBLE | SS_NOTIFY, 102, 15 + BANNER_SHIFT, 40, 18, ST_RDL);
+            let st_rdd = mk("STATIC", "暗色", WS_CHILD | WS_VISIBLE | SS_NOTIFY, 170, 15 + BANNER_SHIFT, 40, 18, ST_RDD);
+            let st_rdy = mk("STATIC", "浅黄", WS_CHILD | WS_VISIBLE | SS_NOTIFY, 238, 15 + BANNER_SHIFT, 40, 18, ST_RDY);
+            let st_rds = mk("STATIC", "跟随系统", WS_CHILD | WS_VISIBLE | SS_NOTIFY, 306, 15 + BANNER_SHIFT, 62, 18, ST_RDS);
             // checkbox 文字由 STATIC 承担：DarkMode_Explorer 主题下系统自绘的
             // checkbox 文字颜色不受 WM_CTLCOLORSTATIC 控制，会隐入深色背景
             let chk_hide = mk(
                 "BUTTON",
                 "",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-                14, 118 + BANNER_SHIFT, 18, 18,
+                14, 46 + BANNER_SHIFT, 18, 18,
                 CHK_AUTOHIDE,
             );
             let st_hide = mk(
                 "STATIC",
                 "失焦时自动隐藏窗口",
                 WS_CHILD | WS_VISIBLE | SS_NOTIFY,
-                38, 119 + BANNER_SHIFT, 220, 18,
+                38, 47 + BANNER_SHIFT, 220, 18,
                 ST_HIDE,
             );
             let chk_auto = mk(
                 "BUTTON",
                 "",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-                14, 144 + BANNER_SHIFT, 18, 18,
+                14, 72 + BANNER_SHIFT, 18, 18,
                 CHK_AUTOSTART,
             );
             let st_auto = mk(
                 "STATIC",
                 "开机时自动启动 MiniNotes",
                 WS_CHILD | WS_VISIBLE | SS_NOTIFY,
-                38, 145 + BANNER_SHIFT, 220, 18,
+                38, 73 + BANNER_SHIFT, 220, 18,
                 ST_AUTO,
             );
             // 编辑器字体行：owner-draw（DarkMode_Explorer 在 Win10 上画不黑 combo
             // 选字段与列表底，字段/条目改由对话框用色板自绘，见 WM_DRAWITEM；
             // HASSTRINGS 让 CB_GETLBTEXT 拿回文本）；下拉列表高度参数 = 展开后的总高
-            let st_edfont = mk("STATIC", "编辑器字体：", WS_CHILD | WS_VISIBLE, 14, 176 + BANNER_SHIFT, 78, 18, ST_EFONT);
+            let st_edfont = mk("STATIC", "编辑器字体：", WS_CHILD | WS_VISIBLE, 14, 104 + BANNER_SHIFT, 78, 18, ST_EFONT);
             let cb_face = mk(
                 "COMBOBOX",
                 "",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL as u32
                     | CBS_OWNERDRAWFIXED as u32 | CBS_HASSTRINGS as u32,
-                94, 174 + BANNER_SHIFT, 204, 240,
+                94, 102 + BANNER_SHIFT, 204, 240,
                 CB_EFONT,
             );
             let cb_size = mk(
@@ -529,7 +516,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 "",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL as u32
                     | CBS_OWNERDRAWFIXED as u32 | CBS_HASSTRINGS as u32,
-                304, 174 + BANNER_SHIFT, 62, 240,
+                304, 102 + BANNER_SHIFT, 62, 240,
                 CB_ESIZE,
             );
             let btn_save = mk("BUTTON", "保存", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 204, GENERAL_BTN_ROW_Y, 80, 30, BTN_SAVE);
@@ -561,8 +548,8 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             let st_khint = mk("STATIC", KEYS_HINT_TEXT, WS_CHILD, 14, KEYS_HINT_Y, 356, KEYS_HINT_H, ST_KHINT);
             let btn_kreset = mk("BUTTON", "恢复默认", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32, 14, KEYS_BTN_ROW_Y, 96, 30, BTN_KRESET);
             let general_ctrls = vec![
-                st_label, ed, st_hint, st_theme, rd_light, rd_dark, rd_yellow, rd_system, st_rdl, st_rdd,
-                st_rdy, st_rds, chk_hide, st_hide, chk_auto, st_auto, st_edfont, cb_face, cb_size,
+                st_theme, rd_light, rd_dark, rd_yellow, rd_system, st_rdl, st_rdd, st_rdy, st_rds, chk_hide,
+                st_hide, chk_auto, st_auto, st_edfont, cb_face, cb_size,
             ];
             let mut keys_ctrls: Vec<HWND> = Vec::new();
             keys_ctrls.extend(&scope_sts);
@@ -574,17 +561,17 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 
             util::apply_font(st_title, font_title);
             util::apply_font(st_tag, font);
-            for h in [st_label, ed, st_theme, rd_light, st_rdl, rd_dark, st_rdd, rd_yellow, st_rdy, rd_system, st_rds, chk_hide, st_hide, chk_auto, st_auto, st_hint, btn_save, btn_cancel, st_edfont, cb_face, cb_size, pg_general, pg_keys, st_khint, btn_kreset] {
+            for h in [st_theme, rd_light, st_rdl, rd_dark, st_rdd, rd_yellow, st_rdy, rd_system, st_rds, chk_hide, st_hide, chk_auto, st_auto, btn_save, btn_cancel, st_edfont, cb_face, cb_size, pg_general, pg_keys, st_khint, btn_kreset] {
                 util::apply_font(h, font);
             }
             for h in scope_sts.iter().chain(&label_sts).chain(&fixed_sts).chain(&key_btns) {
                 util::apply_font(*h, font);
             }
 
-            // 复选框/单选钮的图形与热键输入框的光标在暗色下用系统暗色主题绘制（文字由 STATIC 承担）；
+            // 复选框/单选钮的图形在暗色下用系统暗色主题绘制（文字由 STATIC 承担）；
             // ComboBox 挂同款主题，下拉滚动条/箭头跟随暗色（列表配色见 WM_CTLCOLORLISTBOX）
             let theme_name = if dark { "DarkMode_Explorer" } else { "Explorer" };
-            for h in [rd_light, rd_dark, rd_yellow, rd_system, chk_hide, chk_auto, ed, cb_face, cb_size] {
+            for h in [rd_light, rd_dark, rd_yellow, rd_system, chk_hide, chk_auto, cb_face, cb_size] {
                 SetWindowTheme(h, wide(theme_name).as_ptr(), std::ptr::null());
             }
 
@@ -598,30 +585,12 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 SendMessageW(cb_size, CB_SETCURSEL, i as usize, 0);
             }
 
-            SetWindowTextW(ed, wide(&hotkey::text(m, v)).as_ptr());
-            // 输入框文字垂直居中：单行 EDIT 永远在顶部画文本，框体越高下方空得越多；
-            // EM_SETRECT 只对多行 EDIT 生效，故以 ES_MULTILINE 创建后把格式矩形
-            // 垂直居中（capture_proc 已吞掉全部字符输入与粘贴，不会真的成为多行）。
-            // 注意必须在 WM_SETFONT 之后发送：设置字体会重置格式矩形
-            unsafe {
-                let mut crc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(ed, &mut crc);
-                let line_h = util::font_line_height(font);
-                let fr = RECT {
-                    left: 2,
-                    top: (crc.bottom - line_h) / 2,
-                    right: crc.right - 2,
-                    bottom: crc.bottom,
-                };
-                SendMessageW(ed, EM_SETRECT, 0, &fr as *const RECT as isize);
-            }
             send_checked(rd_light, theme_mode == "light");
             send_checked(rd_dark, theme_mode == "dark");
             send_checked(rd_yellow, theme_mode == "yellow");
             send_checked(rd_system, theme_mode == "system");
             send_checked(chk_hide, auto_hide);
             send_checked(chk_auto, autost);
-            SetWindowSubclass(ed, Some(capture_proc), SUB_CAPTURE, 0);
             // ComboBox 的编辑子控件（CBS_DROPDOWN）与下拉列表发出的 CTLCOLOR 消息
             // 发给 combo 本身：DarkMode_Explorer 主题下 combo 不再转发给对话框，
             // 对话框的配色臂收不到 → 编辑区留白底。子类转发给对话框取暗色画刷
@@ -644,8 +613,6 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     owner,
                     chk_autohide: chk_hide,
                     chk_autostart: chk_auto,
-                    hk_mods: m,
-                    hk_vk: v,
                     font,
                     font_title,
                     logo_dc,
@@ -816,18 +783,17 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_DESTROY => {
             with_st(|s| unsafe {
-                // 恢复全局热键（录入期间已停用，见 open）。取消 / 保存同组合键 /
-                // 保存新组合键三条路统一按 cfg 恢复：保存新组合时 apply 已把 cfg
-                // 更新为新值并注册，这里重注册等价于幂等恢复
+                // 恢复全局热键（打开期间已停用，见 open），统一按 cfg 重注册：快捷键页换过的
+                // 热键在录入时就已写进 cfg（录入时只是试注册、随即注销）
                 if s.hk_dismissed {
                     with_app(|app| {
                         hotkey::unregister(app.hwnd);
-                        if !hotkey::register(app.hwnd, app.cfg.hotkey_mods, app.cfg.hotkey_vk) {
-                            let hk = hotkey::text(app.cfg.hotkey_mods, app.cfg.hotkey_vk);
+                        let hk = app.cfg.hotkey();
+                        if !hotkey::register(app.hwnd, hk.mods, hk.vk) {
                             crate::tray::notify(
                                 app.hwnd,
                                 "MiniNotes 热键恢复失败",
-                                &format!("热键 {} 重新注册失败，可能已被其他程序占用，可左键点击托盘图标唤起。", hk),
+                                &format!("热键 {} 重新注册失败，可能已被其他程序占用，可左键点击托盘图标唤起。", hk.text()),
                             );
                         }
                     });
@@ -992,13 +958,12 @@ unsafe extern "system" fn sbtn_proc(
 
 // ---------- 快捷键页 ----------
 
-/// STATIC 的文字颜色：提示语、banner 标语、快捷键表的「位置」列与固定键位用次级色；
+/// STATIC 的文字颜色：banner 标语、快捷键表的「位置」列与固定键位用次级色；
 /// 快捷键页的提示行在录入被拒时转成警示色
 fn static_text_color(id: i32, p: &theme::Palette) -> COLORREF {
     let idx = id as u32;
     let rows = KEYS_ROWS as u32;
-    let sec = id == ST_HINT as i32
-        || id == ST_TAG as i32
+    let sec = id == ST_TAG as i32
         || (ST_KSCOPE_BASE..ST_KSCOPE_BASE + rows).contains(&idx)
         || (ST_KFIXED_BASE..ST_KFIXED_BASE + rows).contains(&idx);
     if id == ST_KHINT as i32 && st_ready() && with_st(|s| s.key_error.is_some()) {
@@ -1157,7 +1122,7 @@ unsafe extern "system" fn obtn_proc(
 }
 
 /// 键位按钮的录入：进入录入后接管全部按键——只按修饰键显示占位，按下主键即校验并生效，
-/// Esc 取消，字符消息一律吞掉。未在录入时原样放行。
+/// Esc 取消，字符消息一律吞掉。修饰键都松开后回到「按下组合键…」继续等。未在录入时原样放行。
 ///
 /// 只在录入相关的消息上读 ST，其余消息直接交还控件：别的进程发来的 WM_GETOBJECT /
 /// WM_GETTEXT 等属于跨线程 SendMessage，可能在本窗口别处持有 ST 借用时被顺带分发
@@ -1170,7 +1135,7 @@ unsafe extern "system" fn keybtn_proc(
     _id: usize,
     _d: usize,
 ) -> LRESULT {
-    if !matches!(msg, WM_KILLFOCUS | WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR | WM_PASTE) {
+    if !matches!(msg, WM_KILLFOCUS | WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR | WM_PASTE) {
         return DefSubclassProc(hwnd, msg, wp, lp);
     }
     if !st_ready() || !with_st(|s| s.capture.is_some()) {
@@ -1184,16 +1149,42 @@ unsafe extern "system" fn keybtn_proc(
             if vk == keys::VK_ESCAPE {
                 end_capture(hwnd);
             } else if hotkey::is_modifier(vk) {
-                SetWindowTextW(hwnd, wide(&format!("{} + …", mods_text(keys::pressed_mods()))).as_ptr());
+                set_capture_placeholder(hwnd, keys::pressed_mods());
             } else {
                 try_bind(hwnd, keys::Binding::new(keys::pressed_mods(), vk));
             }
             return 1;
         }
+        WM_KEYUP | WM_SYSKEYUP => {
+            // 修饰键松开：还在按的就照着显示；一个都不剩了就回到「按下组合键…」。主键的抬键
+            // 不用管（主键按下时录入已经结束），照常放行
+            if hotkey::is_modifier(wp as u32) {
+                let held = keys::pressed_mods();
+                set_capture_placeholder(hwnd, held);
+                if held == 0 {
+                    note_no_main_key();
+                }
+                return 1;
+            }
+        }
         WM_CHAR | WM_SYSCHAR | WM_PASTE => return 1,
         _ => {}
     }
     DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+/// 录入中按钮上的文字：按着的修饰键（"Ctrl + Alt + …"），一个都没按就是「按下组合键…」
+unsafe fn set_capture_placeholder(btn: HWND, held: u32) {
+    let text = if held == 0 { KEYS_CAPTURING.to_string() } else { format!("{} + …", mods_text(held)) };
+    SetWindowTextW(btn, wide(&text).as_ptr());
+    InvalidateRect(btn, std::ptr::null(), 0);
+}
+
+/// 修饰键都松开了还没等到主键：提示可能是组合键被别的程序占用，录入继续（接着按仍然有效）
+fn note_no_main_key() {
+    with_st(|s| s.key_error = Some(KEYS_NOTE_NO_MAIN.to_string()));
+    let dialog = with_st(|s| s.hwnd);
+    update_key_hint(dialog);
 }
 
 /// 进入录入：同一时间只录一个，按钮显示占位并取得焦点
@@ -1225,24 +1216,32 @@ fn end_capture(btn: HWND) {
     }
 }
 
-/// 录到一个组合键：校验通过立即生效并写盘，否则把原因显示在提示行。两种情况都结束录入
+/// 录到一个组合键：校验通过立即生效并写盘，否则把原因显示在提示行。两种情况都结束录入。
+/// 全局热键多一步：向系统试注册新组合键，被别的程序占着就换不成（原因同样显示在提示行）
 fn try_bind(btn: HWND, b: Binding) {
     let Some(action) = with_st(|s| s.capture) else {
         return;
     };
-    let result = with_st(|s| {
-        // 本窗口里已录入、尚未保存的热键也要避开（保存时会反过来检查）
-        if b == Binding::new(s.hk_mods, s.hk_vk) {
-            return Err(format!("与全局热键（{}）相同：系统会先截走它，软件收不到", b.text()));
+    let result = with_app(|app| {
+        keys::validate(action, b, app.cfg.keys)?;
+        if action == keys::Action::ShowHide {
+            // 打开设置期间全局热键是停用的（见 open）：先试注册，系统放行才换键；随即
+            // 注销，关闭设置时按 cfg 统一恢复。主窗口标题栏上的热键提示跟着 cfg 走
+            if !hotkey::register(app.hwnd, b.mods, b.vk) {
+                return Err(format!("{} 注册失败：已被其他程序占用", b.text()));
+            }
+            hotkey::unregister(app.hwnd);
+            unsafe { InvalidateRect(app.hwnd, std::ptr::null(), 0) };
         }
-        with_app(|app| keys::validate(action, b, app.cfg.keys, Binding::new(app.cfg.hotkey_mods, app.cfg.hotkey_vk)))
+        app.cfg.keys.set(action, b);
+        crate::config::save(&app.cfg);
+        Ok(())
     });
-    match result {
-        Ok(()) => with_app(|app| {
-            app.cfg.keys.set(action, b);
-            crate::config::save(&app.cfg);
-        }),
-        Err(msg) => with_st(|s| s.key_error = Some(msg)),
+    if let Err(msg) = result {
+        with_st(|s| s.key_error = Some(msg));
+    } else {
+        // 录入中途可能提示过「没有收到主键」，这次录成功了就不留它
+        with_st(|s| s.key_error = None);
     }
     let dialog = with_st(|s| s.hwnd);
     end_capture(btn);
@@ -1268,22 +1267,35 @@ fn refresh_key_buttons(dialog: HWND) {
     }
 }
 
-/// 「恢复默认」：全部键位回到默认值并写盘。某个默认键位撞上全局热键（含常规页已录入、
-/// 尚未保存的）时整套不动——那是换键时会被拒绝的状态——原因显示在提示行
+/// 「恢复默认」：全部键位（含全局热键）回到默认值并写盘。默认热键被别的程序占着时热键保持
+/// 现值、其余键位照常恢复，原因显示在提示行；这时某个默认键位又撞上现热键的话整套不动——
+/// 那是换键时会被拒绝的状态
 fn reset_keys(dialog: HWND) {
     with_st(|s| s.capture = None);
-    let result = with_st(|s| {
-        let pending = Binding::new(s.hk_mods, s.hk_vk);
-        with_app(|app| keys::default_bindings(&[pending, Binding::new(app.cfg.hotkey_mods, app.cfg.hotkey_vk)]))
+    let result = with_app(|app| {
+        let all = keys::KeyBindings::default();
+        // 设置打开期间全局热键是停用的（见 open）：试注册默认热键，系统放行才换；随即注销，
+        // 关闭设置时按 cfg 统一恢复
+        let reset = if hotkey::register(app.hwnd, all.hotkey().mods, all.hotkey().vk) {
+            hotkey::unregister(app.hwnd);
+            all
+        } else {
+            keys::default_bindings(app.cfg.hotkey())?
+        };
+        app.cfg.keys = reset;
+        crate::config::save(&app.cfg);
+        if reset.hotkey() == all.hotkey() {
+            Ok(())
+        } else {
+            Err(format!(
+                "默认热键 {} 已被其他程序占用，全局热键保持为 {}；其余键位已恢复默认",
+                all.hotkey().text(),
+                reset.hotkey().text()
+            ))
+        }
     });
     match result {
-        Ok(k) => {
-            with_app(|app| {
-                app.cfg.keys = k;
-                crate::config::save(&app.cfg);
-            });
-            with_st(|s| s.key_error = None);
-        }
+        Ok(()) => with_st(|s| s.key_error = None),
         Err(msg) => with_st(|s| s.key_error = Some(msg)),
     }
     refresh_key_buttons(dialog);
@@ -1373,50 +1385,6 @@ unsafe extern "system" fn combo_proc(
     if msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX {
         let parent = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(hwnd);
         return SendMessageW(parent, msg, wp, lp);
-    }
-    DefSubclassProc(hwnd, msg, wp, lp)
-}
-
-unsafe extern "system" fn capture_proc(
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-    _id: usize,
-    _d: usize,
-) -> LRESULT {
-    if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-        let vk = wp as u32;
-        if !st_ready() {
-            return 1;
-        }
-        let (m0, v0) = with_st(|s| (s.hk_mods, s.hk_vk));
-        if vk == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE as u32 {
-            SetWindowTextW(hwnd, wide(&hotkey::text(m0, v0)).as_ptr());
-            return 1;
-        }
-        // 输入法处理掉的按键（vk = VK_PROCESSKEY）不是用户按的键：忽略，继续等真正的按键
-        if vk == keys::VK_PROCESSKEY {
-            return 1;
-        }
-        let mods = keys::pressed_mods();
-        if hotkey::is_modifier(vk) {
-            // 只按了修饰键：显示占位，等主键
-            SetWindowTextW(hwnd, wide(&format!("{} + …", mods_text(mods))).as_ptr());
-            return 1;
-        }
-        with_st(|s| {
-            s.hk_mods = mods;
-            s.hk_vk = vk;
-        });
-        SetWindowTextW(hwnd, wide(&hotkey::text(mods, vk)).as_ptr());
-        return 1;
-    }
-    if msg == WM_CHAR {
-        return 1; // 吞掉字符输入
-    }
-    if msg == WM_PASTE {
-        return 1; // 阻止右键粘贴：热键只允许键盘录入，且换行会破坏多行化的显示
     }
     DefSubclassProc(hwnd, msg, wp, lp)
 }
@@ -1520,8 +1488,8 @@ unsafe fn combo_selection(parent: HWND, id: u32) -> Option<String> {
     }
 }
 
+/// 「保存」：常规页的改动一次性落盘。全局热键不在这里——它在快捷键页录入即生效
 fn apply(hwnd: HWND) {
-    let (m, v) = with_st(|s| (s.hk_mods, s.hk_vk));
     let auto_hide = with_st(|s| is_checked(s.chk_autohide));
     let autost = with_st(|s| is_checked(s.chk_autostart));
     let theme_mode = with_st(|s| {
@@ -1542,56 +1510,6 @@ fn apply(hwnd: HWND) {
         (face, size)
     });
 
-    if !hotkey::valid(m, v) {
-        unsafe {
-            MessageBoxW(
-                hwnd,
-                wide("热键需包含 Ctrl / Alt / Shift / Win 中至少一个修饰键，请重新录入。").as_ptr(),
-                wide("热键无效").as_ptr(),
-                0x30,
-            );
-        };
-        return;
-    }
-    // 新热键不能与任何应用内快捷键相同：全局热键由系统先截走，那个快捷键就永远收不到
-    let clash = with_app(|app| {
-        keys::ENTRIES
-            .iter()
-            .find(|e| app.cfg.keys.get(e.action) == Binding::new(m, v))
-            .map(|e| e.label)
-    });
-    if let Some(label) = clash {
-        unsafe {
-            MessageBoxW(
-                hwnd,
-                wide(&format!(
-                    "新热键 {} 已是「{}」的快捷键，请先在「快捷键」页为它换一个键。",
-                    hotkey::text(m, v),
-                    label
-                ))
-                .as_ptr(),
-                wide("热键冲突").as_ptr(),
-                0x30,
-            );
-        };
-        return;
-    }
-
-    let hk_ok = with_app(|app| {
-        if app.cfg.hotkey_mods == m && app.cfg.hotkey_vk == v {
-            return true;
-        }
-        hotkey::unregister(app.hwnd);
-        if hotkey::register(app.hwnd, m, v) {
-            app.cfg.hotkey_mods = m;
-            app.cfg.hotkey_vk = v;
-            true
-        } else {
-            let _ = hotkey::register(app.hwnd, app.cfg.hotkey_mods, app.cfg.hotkey_vk);
-            false
-        }
-    });
-    // 无论热键是否注册成功，其余设置都照常保存：一次热键冲突不该把主题/自启等一起丢掉
     autostart_set(autost);
     with_app(|app| {
         app.cfg.auto_hide = auto_hide;
@@ -1607,20 +1525,6 @@ fn apply(hwnd: HWND) {
         crate::window::apply_editor_font(app);
         crate::window::apply_theme(app);
     });
-    if !hk_ok {
-        unsafe {
-            MessageBoxW(
-                hwnd,
-                wide(&format!(
-                    "热键 {} 注册失败，可能已被其他程序占用，已保留原热键；其余设置已保存。",
-                    hotkey::text(m, v)
-                ))
-                .as_ptr(),
-                wide("热键冲突").as_ptr(),
-                0x30,
-            );
-        };
-    }
     unsafe { DestroyWindow(hwnd) };
 }
 
@@ -1640,7 +1544,7 @@ mod tests {
     #[test]
     fn control_ids_do_not_overlap() {
         let singles = [
-            ST_LABEL, ED_HOTKEY, CHK_AUTOHIDE, CHK_AUTOSTART, ST_HINT, BTN_SAVE, BTN_CANCEL, RD_LIGHT, RD_DARK,
+            CHK_AUTOHIDE, CHK_AUTOSTART, BTN_SAVE, BTN_CANCEL, RD_LIGHT, RD_DARK,
             RD_SYSTEM, ST_HIDE, ST_AUTO, ST_TITLE, ST_TAG, ST_RDL, ST_RDD, ST_RDS, ST_EFONT, CB_EFONT, CB_ESIZE,
             RD_YELLOW, ST_RDY, BTN_PAGE_GENERAL, BTN_PAGE_KEYS, ST_KHINT, BTN_KRESET, ST_THEME,
         ];
